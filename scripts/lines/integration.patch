@@ -1,0 +1,384 @@
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -114,6 +114,7 @@
+         )
+ 
+ 
++include(lines/CMakeLists.txt)
+ if(MVDIST_ONLY)
+     include("distribution.cmake")
+ else()
+--- a/src/mvPlotting.h
++++ b/src/mvPlotting.h
+@@ -2,6 +2,7 @@
+ 
+ #include "mvItemRegistry.h"
+ #include <array>
++#include "lines/style.h"
+ #include <implot_internal.h>
+ 
+ struct mvPlotConfig;
+@@ -175,6 +176,7 @@
+ 
+ struct mvLineSeriesConfig : _mvBasicSeriesConfig
+ {
++    Lines::State line;
+     ImPlotLineFlags flags = ImPlotLineFlags_None;
+ };
+ 
+@@ -565,7 +567,7 @@
+     void setDataSource(mvUUID dataSource) override { DearPyGui::set_data_source(*this, dataSource, configData.value); }
+     void* getValue() override { return &configData.value; }
+     PyObject* getPyValue() override { return ToPyList(*configData.value); }
+-    void setPyValue(PyObject* value) override { *configData.value = ToVectVectDouble(value); }
++    void setPyValue(PyObject* value) override { Lines::setValue(configData, value); }
+ };
+ 
+ class mvScatterSeries : public mvAppItem
+--- a/src/mvAppItem.cpp
++++ b/src/mvAppItem.cpp
+@@ -4107,6 +4107,7 @@
+         args.push_back({ mvPyDataType::Bool, "no_clip", mvArgType::KEYWORD_ARG, "False", "markers (if displayed) on the edge of a plot will not be clipped" });
+         args.push_back({ mvPyDataType::Bool, "shaded", mvArgType::KEYWORD_ARG, "False", "a filled region between the line and horizontal origin will be rendered; use add_shade_series for more advanced cases" });
+ 
++        args.push_back({ mvPyDataType::Object, "line_style", mvArgType::KEYWORD_ARG, "None", "Line style API 1 dictionary or None" });
+         setup.about = "Adds a line series to a plot.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         break;
+--- a/src/mvPlotting.cpp
++++ b/src/mvPlotting.cpp
+@@ -1067,7 +1067,10 @@
+ 		xptr = &(*config.value.get())[0];
+ 		yptr = &(*config.value.get())[1];
+ 
+-		ImPlot::PlotLine(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags);
++		if (config.line.style)
++			Lines::plot(item.info.internalLabel.c_str(), config);
++		else
++			ImPlot::PlotLine(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags);
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+@@ -2297,6 +2300,7 @@
+ void
+ DearPyGui::set_positional_configuration(PyObject* inDict, mvLineSeriesConfig& outConfig)
+ {
++	if (outConfig.line.style) return; // already converted and checked atomically
+ 	if (!VerifyRequiredArguments(GetParsers()[GetEntityCommand(mvAppItemType::mvLineSeries)], inDict))
+ 		return;
+ 
+@@ -2741,8 +2745,10 @@
+ 	if (inDict == nullptr)
+ 		return;
+ 
+-	if (PyObject* item = PyDict_GetItemString(inDict, "x")) { (*outConfig.value)[0] = ToDoubleVect(item); }
+-	if (PyObject* item = PyDict_GetItemString(inDict, "y")) { (*outConfig.value)[1] = ToDoubleVect(item); }
++	if (!outConfig.line.style) {
++        if (PyObject* item = PyDict_GetItemString(inDict, "x")) { (*outConfig.value)[0] = ToDoubleVect(item); }
++        if (PyObject* item = PyDict_GetItemString(inDict, "y")) { (*outConfig.value)[1] = ToDoubleVect(item); }
++    }
+ 
+ 	// helper for bit flipping
+ 	auto flagop = [inDict](const char* keyword, int flag, int& flags)
+@@ -3433,6 +3439,8 @@
+ 	if (outDict == nullptr)
+ 		return;
+ 
++	Lines::describe(inConfig.line, outDict);
++
+ 	// helper to check and set bit
+ 	auto checkbitset = [outDict](const char* keyword, int flag, const int& flags)
+ 	{
+--- a/src/dearpygui.cpp
++++ b/src/dearpygui.cpp
+@@ -530,7 +530,13 @@
+ 	if (flags & MV_ITEM_DESC_DRAW_CMP)
+ 		item->drawInfo = std::make_shared<mvAppItemDrawInfo>();
+ 
+-	// register alias if present
++	if (type == mvAppItemType::mvLineSeries &&
++        !Lines::prepare(static_cast<mvLineSeries&>(*item).configData, args, kwargs)) {
++        item->uuid = 0; // the destructor must not erase a registered ID
++        return nullptr;
++    }
++
++    // register alias if present
+ 	if (!alias.empty())
+ 	{
+ 		RemoveAlias(*GContext->itemRegistry, item->config.alias, true);
+@@ -575,7 +581,12 @@
+ 	MV_ITEM_TYPES
+ 	#undef X
+ 
+-	// color maps
++	methods.push_back({"get_line_style_api_version", [](PyObject*,PyObject*) { return PyLong_FromLong(1); }, METH_NOARGS, nullptr});
++    methods.push_back({"get_line_style_status", line_style_status, METH_O, nullptr});
++    methods.push_back({"retry_line_style_renderer", [](PyObject*,PyObject*) { Lines::retry(); return GetPyNone(); }, METH_NOARGS, nullptr});
++    methods.push_back({"get_line_style_metrics", [](PyObject*,PyObject*) { mvPySafeLockGuard lk(GContext->mutex); return Lines::stats(); }, METH_NOARGS, nullptr});
++
++    // color maps
+ 	MV_ADD_COMMAND(bind_colormap);
+ 	MV_ADD_COMMAND(sample_colormap);
+ 	MV_ADD_COMMAND(get_colormap_color);
+--- a/src/dearpygui_commands.h
++++ b/src/dearpygui_commands.h
+@@ -2625,6 +2625,14 @@
+ 			mvToolManager::Reset();
+ 			ClearItemRegistry(*GContext->itemRegistry);
+ 
++			Lines::reset();
++#ifdef _WIN32
++            if (GContext->graphics.ok) {
++                cleanup_graphics(GContext->graphics);
++                GContext->graphics = {};
++                mvCleanupViewport(*GContext->viewport);
++            }
++#endif
+ 			ImNodes::DestroyContext();
+ 			ImPlot::DestroyContext();
+ 			ImGui::DestroyContext();
+@@ -4002,6 +4010,20 @@
+ }
+ 
+ static PyObject*
++line_style_status(PyObject*, PyObject* arg)
++{
++    mvPySafeLockGuard lk(GContext->mutex);
++    auto* item = GetItem(*GContext->itemRegistry, GetIDFromPyObject(arg));
++    if (!item || item->type != mvAppItemType::mvLineSeries) {
++        PyErr_SetString(PyExc_ValueError, "item must be a line series");
++        return nullptr;
++    }
++    const auto& state = static_cast<mvLineSeries*>(item)->configData.line;
++    const char* reason = state.native ? "" : Lines::deviceLost() ? "device_lost" : state.reason;
++    return Py_BuildValue("{s:s,s:s}", "mode", state.native ? "native" : *reason ? "fallback" : "styled", "reason", reason);
++}
++
++static PyObject*
+ configure_item(PyObject* self, PyObject* args, PyObject* kwargs)
+ {
+ 
+@@ -4012,7 +4034,9 @@
+ 
+ 	if (appitem)
+ 	{
+-		//appitem->checkArgs(args, kwargs);
++		if (appitem->type == mvAppItemType::mvLineSeries &&
++            !Lines::prepare(static_cast<mvLineSeries*>(appitem)->configData, nullptr, kwargs))
++            return nullptr;
+ 		appitem->handleKeywordArgs(kwargs, GetEntityCommand(appitem->type));
+ 	}
+ 	else
+@@ -4099,6 +4123,7 @@
+ 	Py_XINCREF(value);
+ 	item->setPyValue(value);
+ 	Py_XDECREF(value);
++	if (PyErr_Occurred()) return nullptr;
+ 
+ 	return GetPyNone();
+ }
+--- a/src/mvViewport_win32.cpp
++++ b/src/mvViewport_win32.cpp
+@@ -1,4 +1,5 @@
+ #include "mvWindowsSpecifics.h"
++#include "lines/style.h"
+ 
+ 
+ static BYTE gprevious_ime_char;
+@@ -454,12 +455,14 @@
+ 	ImGui_ImplWin32_Shutdown();
+ 	::DestroyWindow(viewportData->handle);
+ 	::UnregisterClass(viewportData->wc.lpszClassName, viewportData->wc.hInstance);
++    delete viewportData;
++    viewport.platformSpecifics = nullptr;
+ }
+ 
+ void
+ mvRenderFrame()
+ {
+-	if (!mvPrerender(*GContext->viewport))
++	if (Lines::deviceLost() || !mvPrerender(*GContext->viewport))
+ 		return;
+ 	Render();
+ 	present(GContext->graphics, GContext->viewport->clearColor, GContext->viewport->vsync);
+--- a/src/mvGraphics_win32.cpp
++++ b/src/mvGraphics_win32.cpp
+@@ -1,6 +1,7 @@
+ #include "mvGraphics.h"
+ 
+ #include "mvWindowsSpecifics.h"
++#include "lines/style.h"
+ 
+ static std::vector <IDXGIAdapter*>
+ EnumerateAdapters()
+@@ -60,6 +61,10 @@
+ 	sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+ 
+ 	auto adapters = EnumerateAdapters();
++    struct ReleaseAdapters {
++        std::vector<IDXGIAdapter*>& adapters;
++        ~ReleaseAdapters() { for (auto adapter : adapters) adapter->Release(); }
++    } releaseAdapters{adapters};
+ 
+ 	UINT createDeviceFlags = 0;
+ 	D3D_FEATURE_LEVEL featureLevel;
+@@ -206,10 +211,15 @@
+ 	graphicsData->deviceContext->OMSetRenderTargets(1, &graphicsData->target, nullptr);
+ 	graphicsData->deviceContext->ClearRenderTargetView(graphicsData->target, clearColor);
+ 	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
++	Lines::finish();
+ 
+ 	static UINT presentFlags = 0;
+-	if (graphicsData->swapChain->Present(vsync ? 1 : 0, presentFlags) == DXGI_STATUS_OCCLUDED)
+-	{
++	HRESULT hr = graphicsData->swapChain->Present(vsync ? 1 : 0, presentFlags);
++    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
++        { Lines::lost(); StopRendering(); }
++	if (hr == DXGI_STATUS_OCCLUDED)
++	{
++		Lines::occluded();
+ 		presentFlags = DXGI_PRESENT_TEST;
+ 		Sleep(20);
+ 	}
+--- a/thirdparty/implot/implot_items.cpp
++++ b/thirdparty/implot/implot_items.cpp
+@@ -29,6 +29,7 @@
+ #include "implot.h"
+ #ifndef IMGUI_DISABLE
+ #include "implot_internal.h"
++#include "lines/hooks.h"
+ 
+ //-----------------------------------------------------------------------------
+ // [SECTION] Macros and Defines
+@@ -402,6 +403,7 @@
+     SetupLock();
+     bool just_created;
+     ImPlotItem* item = RegisterOrGetItem(label_id, flags, &just_created);
++    Lines::registerIcon(item->ID);
+     // set current item
+     gp.CurrentItem = item;
+     ImPlotNextItemData& s = gp.NextItemData;
+@@ -1578,7 +1580,7 @@
+             return;
+         }
+         const ImPlotNextItemData& s = GetItemData();
+-        if (getter.Count > 1) {
++        if (!Lines::emit(s) && getter.Count > 1) {
+             if (ImHasFlag(flags, ImPlotLineFlags_Shaded) && s.RenderFill) {
+                 const ImU32 col_fill = ImGui::GetColorU32(s.Colors[ImPlotCol_Fill]);
+                 GetterOverrideY<_Getter> getter2(getter, 0);
+--- a/thirdparty/implot/implot.cpp
++++ b/thirdparty/implot/implot.cpp
+@@ -132,6 +132,7 @@
+ #include "implot.h"
+ #ifndef IMGUI_DISABLE
+ #include "implot_internal.h"
++#include "lines/hooks.h"
+ 
+ #include <stdlib.h>
+ 
+@@ -578,7 +579,7 @@
+     // vars
+     const int   nItems      = items.GetLegendCount();
+     const float txt_ht      = ImGui::GetTextLineHeight();
+-    const float icon_size   = txt_ht;
++    const float icon_size   = Lines::iconWidth(items, txt_ht);
+     // get label max width
+     float max_label_width = 0;
+     float sum_label_width = 0;
+@@ -629,7 +630,7 @@
+ bool ShowLegendEntries(ImPlotItemGroup& items, const ImRect& legend_bb, bool hovered, const ImVec2& pad, const ImVec2& spacing, bool vertical, ImDrawList& DrawList) {
+     // vars
+     const float txt_ht      = ImGui::GetTextLineHeight();
+-    const float icon_size   = txt_ht;
++    const float icon_size   = Lines::iconWidth(items, txt_ht);
+     const float icon_shrink = 2;
+     ImU32 col_txt           = GetStyleColorU32(ImPlotCol_LegendText);
+     ImU32 col_txt_dis       = ImAlphaU32(col_txt, 0.25f);
+@@ -662,10 +663,10 @@
+         sum_label_width        += label_width;
+         ImRect icon_bb;
+         icon_bb.Min = top_left + ImVec2(icon_shrink,icon_shrink);
+-        icon_bb.Max = top_left + ImVec2(icon_size - icon_shrink, icon_size - icon_shrink);
++        icon_bb.Max = top_left + ImVec2(icon_size - icon_shrink, txt_ht - icon_shrink);
+         ImRect label_bb;
+         label_bb.Min = top_left;
+-        label_bb.Max = top_left + ImVec2(label_width + icon_size, icon_size);
++        label_bb.Max = top_left + ImVec2(label_width + icon_size, txt_ht);
+         ImU32 col_txt_hl;
+         ImU32 col_item = ImAlphaU32(item->Color,1);
+ 
+@@ -705,7 +706,8 @@
+         else
+             col_icon = item->Show ? col_item : col_txt_dis;
+ 
+-        DrawList.AddRectFilled(icon_bb.Min, icon_bb.Max, col_icon);
++        if (!Lines::icon(DrawList, item->ID, icon_bb, col_icon))
++            DrawList.AddRectFilled(icon_bb.Min, icon_bb.Max, col_icon);
+         const char* text_display_end = ImGui::FindRenderedTextEnd(label, nullptr);
+         if (label != text_display_end)
+             DrawList.AddText(top_left + ImVec2(icon_size, 0), item->Show ? col_txt_hl  : col_txt_dis, label, text_display_end);
+--- a/dearpygui/dearpygui.py
++++ b/dearpygui/dearpygui.py
+@@ -5845,7 +5845,19 @@
+ 
+ 	return internal_dpg.add_knob_float(label=label, user_data=user_data, use_internal_label=use_internal_label, tag=tag, width=width, height=height, indent=indent, parent=parent, before=before, source=source, payload_type=payload_type, callback=callback, drag_callback=drag_callback, drop_callback=drop_callback, show=show, enabled=enabled, pos=pos, filter_key=filter_key, tracked=tracked, track_offset=track_offset, default_value=default_value, min_value=min_value, max_value=max_value, **kwargs)
+ 
+-def add_line_series(x : Union[List[float], Tuple[float, ...]], y : Union[List[float], Tuple[float, ...]], *, label: str =None, user_data: Any =None, use_internal_label: bool =True, tag: Union[int, str] =0, parent: Union[int, str] =0, before: Union[int, str] =0, source: Union[int, str] =0, show: bool =True, segments: bool =False, loop: bool =False, skip_nan: bool =False, no_clip: bool =False, shaded: bool =False, **kwargs) -> Union[int, str]:
++def get_line_style_api_version() -> int:
++    return internal_dpg.get_line_style_api_version()
++
++def get_line_style_status(item: Union[int, str]) -> dict:
++    return internal_dpg.get_line_style_status(item)
++
++def retry_line_style_renderer() -> None:
++    internal_dpg.retry_line_style_renderer()
++
++def get_line_style_metrics() -> dict:
++    return internal_dpg.get_line_style_metrics()
++
++def add_line_series(x : Union[List[float], Tuple[float, ...]], y : Union[List[float], Tuple[float, ...]], *, label: str =None, user_data: Any =None, use_internal_label: bool =True, tag: Union[int, str] =0, parent: Union[int, str] =0, before: Union[int, str] =0, source: Union[int, str] =0, show: bool =True, segments: bool =False, loop: bool =False, skip_nan: bool =False, no_clip: bool =False, shaded: bool =False, line_style: Union[dict, None] =None, **kwargs) -> Union[int, str]:
+ 	"""	 Adds a line series to a plot.
+ 
+ 	Args:
+@@ -5865,15 +5877,16 @@
+ 		no_clip (bool, optional): markers (if displayed) on the edge of a plot will not be clipped
+ 		shaded (bool, optional): a filled region between the line and horizontal origin will be rendered; use add_shade_series for more advanced cases
+ 		id (Union[int, str], optional): (deprecated) 
+-	Returns:
+-		Union[int, str]
+-	"""
+-
+-	if 'id' in kwargs.keys():
+-		warnings.warn('id keyword renamed to tag', DeprecationWarning, 2)
+-		tag=kwargs['id']
+-
+-	return internal_dpg.add_line_series(x, y, label=label, user_data=user_data, use_internal_label=use_internal_label, tag=tag, parent=parent, before=before, source=source, show=show, segments=segments, loop=loop, skip_nan=skip_nan, no_clip=no_clip, shaded=shaded, **kwargs)
++		line_style (dict, optional): Complete API 1 style or None.
++	Returns:
++		Union[int, str]
++	"""
++
++	if 'id' in kwargs.keys():
++		warnings.warn('id keyword renamed to tag', DeprecationWarning, 2)
++		tag=kwargs['id']
++
++	return internal_dpg.add_line_series(x, y, label=label, user_data=user_data, use_internal_label=use_internal_label, tag=tag, parent=parent, before=before, source=source, show=show, segments=segments, loop=loop, skip_nan=skip_nan, no_clip=no_clip, shaded=shaded, line_style=line_style, **kwargs)
+ 
+ def add_listbox(items : Union[List[str], Tuple[str, ...]] =(), *, label: str =None, user_data: Any =None, use_internal_label: bool =True, tag: Union[int, str] =0, width: int =0, indent: int =-1, parent: Union[int, str] =0, before: Union[int, str] =0, source: Union[int, str] =0, payload_type: str ='$$DPG_PAYLOAD', callback: Callable =None, drag_callback: Callable =None, drop_callback: Callable =None, show: bool =True, enabled: bool =True, pos: Union[List[int], Tuple[int, ...]] =[], filter_key: str ='', tracked: bool =False, track_offset: float =0.5, default_value: str ='', num_items: int =3, **kwargs) -> Union[int, str]:
+ 	"""	 Adds a listbox. If height is not large enough to show all items a scroll bar will appear.
+--- a/dearpygui/_dearpygui.pyi
++++ b/dearpygui/_dearpygui.pyi
+@@ -359,7 +359,11 @@
+ 	"""Adds a knob that rotates based on change in x mouse position."""
+ 	...
+ 
+-def add_line_series(x : Union[List[float], Tuple[float, ...]], y : Union[List[float], Tuple[float, ...]], *, label: str ='', user_data: Any ='', use_internal_label: bool ='', tag: Union[int, str] ='', parent: Union[int, str] ='', before: Union[int, str] ='', source: Union[int, str] ='', show: bool ='', segments: bool ='', loop: bool ='', skip_nan: bool ='', no_clip: bool ='', shaded: bool ='') -> Union[int, str]:
++def get_line_style_api_version() -> int: ...
++def get_line_style_status(item: Union[int, str]) -> dict: ...
++def retry_line_style_renderer() -> None: ...
++def get_line_style_metrics() -> dict: ...
++def add_line_series(x : Union[List[float], Tuple[float, ...]], y : Union[List[float], Tuple[float, ...]], *, label: str ='', user_data: Any ='', use_internal_label: bool ='', tag: Union[int, str] ='', parent: Union[int, str] ='', before: Union[int, str] ='', source: Union[int, str] ='', show: bool ='', segments: bool ='', loop: bool ='', skip_nan: bool ='', no_clip: bool ='', shaded: bool ='', line_style: Union[dict, None] =None) -> Union[int, str]:
+ 	"""Adds a line series to a plot."""
+ 	...
+ 

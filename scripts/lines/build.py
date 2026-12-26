@@ -1,0 +1,143 @@
+"""Build a Windows release from a pristine tagged source export plus our patch."""
+import argparse
+import base64
+import csv
+import hashlib
+import io
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[2]
+BASE = "719d068967ace64eb9ff4171f2052a0799fd6c35"
+VERSION = "2.3.1+lines.1"
+WORK = ROOT / "build" / "lines"
+GIT = ["git", "-c", f"safe.directory={ROOT.as_posix()}"]
+PATCH = ROOT / "scripts/lines/integration.patch"
+
+
+def git(*args):
+    return subprocess.check_output([*GIT, *args], cwd=ROOT, text=True).strip()
+
+
+def export(dest, baseline, deps):
+    if git("rev-parse", "v2.3.1^{commit}") != BASE:
+        raise RuntimeError("Unexpected v2.3.1 tag")
+    with tempfile.TemporaryFile() as output:
+        subprocess.run([*GIT, "archive", BASE], cwd=ROOT, stdout=output, check=True)
+        output.seek(0)
+        with tarfile.open(fileobj=output) as archive:
+            archive.extractall(dest, filter="data") if hasattr(tarfile, "data_filter") else archive.extractall(dest)
+    for name in ("imgui", "implot", "freetype"):
+        rel = f"thirdparty/{name}"
+        rev = git("rev-parse", f"{BASE}:{rel}")
+        src = deps / name
+        if not (src / ".git").exists():
+            url = git("config", "-f", dest / ".gitmodules", "--get", f"submodule.{rel}.url")
+            git("init", "-q", src)
+            git("-C", src, "fetch", "--depth=1", "--no-tags", url, rev)
+            git("-C", src, "checkout", "--detach", rev)
+        if git("-C", src, "rev-parse", "HEAD") != rev:
+            raise RuntimeError(f"Incorrect dependency {name}: expected {rev}")
+        # Export only tracked bytes, including when a local submodule is dirty.
+        with tempfile.TemporaryFile() as out:
+            subprocess.run([*GIT, "-C", src, "archive", rev], stdout=out, check=True)
+            out.seek(0)
+            with tarfile.open(fileobj=out) as archive:
+                if hasattr(tarfile, "data_filter"):
+                    archive.extractall(dest / rel, filter="data")
+                else:
+                    archive.extractall(dest / rel)
+    if not baseline:
+        git("apply", "--ignore-space-change", "--directory", dest.relative_to(ROOT).as_posix(), PATCH)
+        shutil.copytree(ROOT / "src/lines", dest / "src/lines")
+
+
+def wheel(src, binary, abi, baseline=False):
+    """Package the upstream Python modules and the compiled extension (PEP 427)."""
+    version = "2.3.1" if baseline else VERSION
+    tag = f"cp{abi}-cp{abi}-win_amd64"
+    output = ROOT / "dist" / ("baseline" if baseline else "lines")
+    output.mkdir(exist_ok=True, parents=True)
+    target = output / f"dearpygui-{version}-{tag}.whl"
+    info = f"dearpygui-{version}.dist-info"
+    files = {}
+    for name in ("dearpygui.py", "_dearpygui.pyi", "demo.py", "experimental.py", "type_info.py"):
+        files["dearpygui/" + name] = (src / "dearpygui" / name).read_bytes()
+    files["dearpygui/_dearpygui.pyd"] = binary.read_bytes()
+    files["dearpygui/__init__.py"] = f"__version__ = '{version}'\n".encode()
+    files[f"{info}/METADATA"] = (
+        f"Metadata-Version: 2.1\nName: dearpygui\nVersion: {version}\n"
+        "Summary: Dear PyGui for Windows x64\nLicense: MIT\nRequires-Python: >=3.10\n\n"
+        "Portions of this software are copyright (c) 2019 The FreeType Project (www.freetype.org). "
+        "All rights reserved.\n").encode()
+    files[f"{info}/WHEEL"] = (
+        f"Wheel-Version: 1.0\nGenerator: dpg-lines\nRoot-Is-Purelib: false\nTag: {tag}\n").encode()
+    files[f"{info}/licenses/LICENSE"] = (src / "LICENSE").read_bytes()
+    for path in (src / "thirdparty").glob("*/LICENSE*"):
+        files[f"{info}/licenses/{path.parent.name}-{path.name}"] = path.read_bytes()
+    files[f"{info}/licenses/FreeType-FTL.txt"] = (src / "thirdparty/freetype/docs/FTL.TXT").read_bytes()
+    for path in (src / "thirdparty/stb").glob("*.h"):
+        text = path.read_bytes()
+        start = text.rfind(b"ALTERNATIVE A")
+        if start >= 0:
+            files[f"{info}/licenses/{path.name}.txt"] = text[start:]
+    files[f"{info}/revision.txt"] = (f"DPG {BASE}\n" + ("" if baseline else
+        f"line_style API 1\npatch SHA256 {hashlib.sha256(PATCH.read_bytes()).hexdigest()}\n")).encode()
+    if not baseline:
+        for path in sorted((src / "src/lines").iterdir()):
+            stamp = hashlib.sha256(path.read_bytes()).hexdigest()
+            files[f"{info}/revision.txt"] += f"{path.name} SHA256 {stamp}\n".encode()
+    record = io.StringIO()
+    writer = csv.writer(record)
+    for name, data in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+        writer.writerow([name, "sha256=" + digest, len(data)])
+    writer.writerow([f"{info}/RECORD", "", ""])
+    files[f"{info}/RECORD"] = record.getvalue().encode()
+    with zipfile.ZipFile(target, "w") as archive:
+        for name, data in sorted(files.items()):
+            archive.writestr(zipfile.ZipInfo(name), data, zipfile.ZIP_DEFLATED)
+    result = hashlib.sha256(target.read_bytes()).hexdigest()
+    target.with_suffix(".whl.sha256").write_text(f"{result}  {target.name}\n", encoding="ascii")
+    print(target, result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--deps", type=Path, default=WORK / "deps-git")
+    parser.add_argument("--source", type=Path, help="Build from an already patched source export")
+    parser.add_argument("--jobs", type=int, default=6)
+    args = parser.parse_args()
+    if sys.platform != "win32" or sys.maxsize < 2**32 or sys.version_info[:2] not in ((3, 10), (3, 13)):
+        parser.error("Use CPython 3.10 or 3.13 for Windows x64")
+    if not all(shutil.which(x) for x in ["cmake", "cl", "ninja", "fxc"]):
+        parser.error("Use the VS x64 developer prompt with CMake, Ninja, MSVC and Windows SDK")
+    WORK.mkdir(exist_ok=True, parents=True)
+    abi = f"3{sys.version_info.minor}"
+    dest = Path(tempfile.mkdtemp(dir=WORK, prefix=f"cp{abi}-"))
+    print("Source export:", dest, flush=True)
+    if args.source:
+        if args.baseline or not (args.source / "src/lines/lines.hlsl").is_file():
+            parser.error("--source requires a patched DPG-LINE-01 export")
+        shutil.copytree(args.source, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns(
+            ".git", "build", "dist", "obj", "cmake-build-local", "__pycache__"))
+    else:
+        export(dest, args.baseline, args.deps.resolve())
+    version = "2.3.1" if args.baseline else VERSION
+    subprocess.run(["cmake", "-S", dest, "-B", dest / "obj", "-G", "Ninja",
+                    "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+                    "-DMVDIST_ONLY=ON", f"-DMVDPG_VERSION={version}",
+                    f"-DMV_PY_VERSION=3.{sys.version_info.minor}", f"-DPython_ROOT_DIR={sys.base_prefix}"],
+                   check=True)
+    subprocess.run(["cmake", "--build", dest / "obj", "--parallel", str(args.jobs)], check=True)
+    wheel(dest, dest / "cmake-build-local/DearPyGui/_dearpygui.pyd", abi, args.baseline)
+
+
+if __name__ == "__main__":
+    main()
