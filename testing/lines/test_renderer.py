@@ -1,4 +1,5 @@
 """Integration checks with a real DPG viewport. Run in an isolated process."""
+import ctypes
 import math
 import os
 from pathlib import Path
@@ -15,7 +16,8 @@ class Renderer(unittest.TestCase):
     def setUp(self):
         d.create_context()
         self.addCleanup(d.destroy_context)
-        d.create_viewport(width=920, height=800, title="DPG renderer test", vsync=False)
+        self.title=f"DPG renderer test {os.getpid()}"
+        d.create_viewport(width=920, height=800, title=self.title, vsync=False)
         with d.window() as root:
             with d.plot(width=820, height=700, no_inputs=True, no_frame=True) as self.plot:
                 opts = dict(no_gridlines=True, no_tick_labels=True, no_tick_marks=True,
@@ -54,6 +56,43 @@ class Renderer(unittest.TestCase):
             w, h, _, image = d.load_image(str(path))
             x, y = map(round, d.get_item_rect_min(self.plot))
             return lambda u, v: image[4*((y+700-1-v)*w+x+u)]
+
+    def test_buffer_reuse_on_zoom_and_scroll(self):
+        def update(k):
+            d.set_value(self.item, [[float(j+k+50) for j in range(400)],
+                                   [350.+25.*math.sin(.05*(j+k)) for j in range(400)]])
+            d.set_axis_limits(self.x, k/2, 820.-k)
+            return self.frames()
+        update(0)
+        first=self.frames()
+        for k in range(1,11):
+            last=update(k)
+        self.assertEqual(last["buffer_creates"],first["buffer_creates"])
+        for key in ("uploads","buffer_reuses"):
+            self.assertGreaterEqual(last[key]-first[key],10)
+        self.assertGreater(last["uploaded_bytes"],first["uploaded_bytes"])
+        self.assertEqual(d.get_line_style_status(self.item)["mode"],"styled")
+
+    @unittest.skipUnless(os.name=="nt","Win32 timer")
+    def test_move_timer_diagnostics(self):
+        # Exercise only this process's DPG window. No input or physical dragging.
+        user=ctypes.windll.user32
+        user.FindWindowW.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p]
+        user.FindWindowW.restype=ctypes.c_void_p
+        hwnd=ctypes.c_void_p(user.FindWindowW(None,self.title))
+        self.assertTrue(hwnd.value)
+        pid=ctypes.c_ulong()
+        user.GetWindowThreadProcessId(hwnd,ctypes.byref(pid))
+        self.assertEqual(pid.value,os.getpid())
+        first=self.frames()
+        for msg,param in [(0x0231,0),(0x0113,1),(0x0113,1),(0x0232,0)]:
+            self.assertTrue(user.PostMessageW(hwnd,msg,param,0))
+        last=self.frames()
+        loops,timers,draws=[last[k]-first[k] for k in ("move_loops","timer_frames","draws")]
+        print(f"One Python frame: move loops={loops}, timer frames={timers}, draws={draws}")
+        self.assertEqual(loops,1)
+        self.assertGreaterEqual(timers,2)
+        self.assertEqual(draws,timers+1)
 
     def test_horizontal(self):
         for name, period, dash, dots in [("dashed",12,8,[]),("dotted",6,0,[0]),
@@ -94,6 +133,24 @@ class Renderer(unittest.TestCase):
                     dist=math.dist(dot,points[0])
                     k=math.floor(dist/step)
                     self.assertGreaterEqual(sample(k),.5,(name,angle,dist))
+
+    def test_phase_while_scrolling_float_limits(self):
+        # A 50 ms translation of a 4.999 s window shifts the image by 8.20 px.
+        # Ticks 202 -> 203 and 204 -> 205 change the float-rounded axis span.
+        # Use sparse collinear points so the first retained point is unambiguous.
+        for tick in range(202, 208):
+            start = tick * 50
+            xs = [(start + i * 50) / 1000 for i in range(100)]
+            d.set_value(self.item, [xs, [350] * len(xs)])
+            d.set_axis_limits(self.x, xs[0], (start + 4999) / 1000)
+            read = self.capture(f"scroll-phase-{tick}")
+            self.assertEqual(d.get_line_style_status(self.item)["mode"], "styled")
+            shift = round((tick - 202) * 50 * 820 / 4999)
+            # Inspect the same dashes and gaps, away from antialiased edges.
+            for u in range(60, 780, 12):
+                for offset, lit in ((3, True), (9, False)):
+                    pixel = u + offset - shift
+                    self.assertEqual(read(pixel, 350) >= .5, lit, (tick, pixel))
 
     def test_scrolling_and_zoom(self):
         d.set_value(self.item,[[20,30,50,100],[350]*4])

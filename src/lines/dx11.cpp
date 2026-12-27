@@ -13,7 +13,7 @@ namespace Lines {
 using Microsoft::WRL::ComPtr;
 struct Buffer {
     ComPtr<ID3D11Buffer> vb;
-    UINT count=0;
+    UINT count=0, capacity=0;
 };
 namespace DX {
 struct Material {
@@ -110,15 +110,31 @@ const char* prepare(float& dpi) {
     if(!resize(int(size.x),int(size.y))) return "buffer_error";
     return "";
 }
-bool upload(Handle& handle,const Segment* data,size_t n) {
-    D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth=UINT(sizeof(Segment)*n);
-    desc.Usage=D3D11_USAGE_IMMUTABLE;
-    desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
-    D3D11_SUBRESOURCE_DATA init{data,0,0};
-    handle=std::make_shared<Buffer>();
-    handle->count=UINT(n);
-    return SUCCEEDED(gpu.device->CreateBuffer(&desc,&init,&handle->vb));
+bool upload(Handle& handle,const Segment* data,size_t n,size_t capacity) {
+    if(n==0 || n>capacity || capacity>UINT_MAX/sizeof(Segment)) return false;
+    // A queued ImDrawCmd can still reference this handle. Never overwrite
+    // its data before the draw callback runs. WRITE_DISCARD handles GPU use.
+    const bool reuse=handle && handle.use_count()==1 && handle->capacity==capacity;
+    auto next=reuse?handle:std::make_shared<Buffer>();
+    if(!reuse) {
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth=UINT(sizeof(Segment)*capacity);
+        desc.Usage=D3D11_USAGE_DYNAMIC;
+        desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
+        desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+        if(FAILED(gpu.device->CreateBuffer(&desc,nullptr,&next->vb))) return false;
+        next->capacity=UINT(capacity);
+        ++metrics.creates;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if(FAILED(gpu.ctx->Map(next->vb.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&mapped))) return false;
+    std::memcpy(mapped.pData,data,n*sizeof(Segment));
+    gpu.ctx->Unmap(next->vb.Get(),0);
+    if(reuse) ++metrics.discards;
+    metrics.uploadedBytes+=n*sizeof(Segment);
+    next->count=UINT(n);
+    handle=std::move(next);
+    return true;
 }
 
 // Timestamp queries are polled without waiting. The interval spans all

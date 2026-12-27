@@ -30,5 +30,12 @@ void finish();
 void lost();
 bool deviceLost();
 void occluded();
+void enterMove();
+void timerFrame();
+void frameStart();
+void frameReady();
+void frameDrawn();
+void beforePresent();
+void afterPresent();
 PyObject* stats();
 }

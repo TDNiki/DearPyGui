@@ -1,0 +1,86 @@
+name: Dear PyGui Lines
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*-lines.*']
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: x64
+      - name: Build patched source and check geometry
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /nologo /EHsc /std:c++17 /O2 testing\lines\geometry_test.cpp || exit /b 1
+          geometry_test.exe || exit /b 1
+          python scripts\lines\build.py --jobs 3
+      - name: Test installed wheel without a display
+        run: |
+          $wheel = Get-Item dist/lines/*.whl
+          python testing/lines/check_wheel.py $wheel.FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lines-${{ matrix.python }}
+          path: dist/lines/*.whl*
+          if-no-files-found: error
+
+  validate:
+    needs: wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lines-*
+          merge-multiple: true
+          path: release
+      - name: Verify checksums and generate installer
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then args=(--tag "$TAG"); fi
+          python3 scripts/lines/release.py release --repository "$GITHUB_REPOSITORY" "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: release/
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+      - name: Publish verified wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Dear PyGui $TAG" --notes-file notes.md *.whl *.zip requirements.txt SHA256SUMS

@@ -11,6 +11,7 @@
 *.txt  text
 *.html text
 *.sh   text eol=lf
+scripts/lines/integration.patch text eol=lf
 *.yml  text
 *.ttf  binary
 *.png  binary

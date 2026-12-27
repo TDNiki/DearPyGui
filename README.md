@@ -1,3 +1,25 @@
+## Dear PyGui Lines for Windows x64
+
+This fork adds line styles to Dear PyGui. Use a fresh virtual environment with
+standard 64-bit CPython 3.10 through 3.14, the Visual C++ x64 runtime and Direct3D 11.
+The [Lines release](https://github.com/TDNiki/DearPyGui/releases/tag/v2.3.1-lines.3)
+provides a pip requirements file with SHA-256 hashes for all five wheels.
+
+```powershell
+python -m venv .venv-lines
+.\.venv-lines\Scripts\python.exe -m pip install -r https://github.com/TDNiki/DearPyGui/releases/download/v2.3.1-lines.3/requirements.txt
+.\.venv-lines\Scripts\python.exe -c "import dearpygui.dearpygui as d; print(d.get_line_style_api_version())"
+```
+
+The check prints `1`. For offline use, extract the win64 ZIP and run
+`python -m pip install -r offline.txt` from the extracted directory in your virtual environment.
+The upstream installation instructions below install the standard PyPI package.
+
+Maintainers can run **Dear PyGui Lines** manually to build and test without publishing.
+Pushing a tag such as `v2.3.1-lines.3` publishes only after all five checks pass.
+Keep the tag in sync with `VERSION` in `scripts/lines/build.py` and
+`testing/lines/check_wheel.py`, and update the links above for each release.
+
 <h1 align="center">
   <br>
   <a href="https://github.com/hoffstadt/DearPyGui"><img src="https://raw.githubusercontent.com/hoffstadt/DearPyGui/assets/readme/dpg_logo_button.png" alt="Dear PyGui logo"></a>

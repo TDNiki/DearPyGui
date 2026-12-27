@@ -49,6 +49,19 @@ class LineStyleTests(unittest.TestCase):
         self.assertIn("reason", status)
         self.assertTrue(callable(d.retry_line_style_renderer))
 
+    def test_float_pair_copy_and_fallback(self):
+        item=self.add(line_style=style())
+        x,y=[0.,.125,.25],[2.,-3.,5.]
+        d.set_value(item,[x,y])
+        x[0]=6.
+        self.assertEqual(d.get_value(item)[:2],[[0.,.125,.25],y])
+        d.set_value(item,(tuple(x),tuple(y)))
+        self.assertEqual(d.get_value(item)[:2],[x,y])
+        self.reject_change(ValueError,item,d.set_value,[x,y[:-1]])
+        self.reject_change(TypeError,item,d.set_value,[x,[1.,2.,"bad"]])
+        d.set_value(item,[x,[1.,2,3.]])
+        self.assertEqual(d.get_value(item)[:2],[x,[1.,2.,3.]])
+
     def test_phase(self):
         periods = dict(solid=0, dashed=12, dotted=6, dash_dot=18, dash_dot_dot=22)
         for kind, period in periods.items():

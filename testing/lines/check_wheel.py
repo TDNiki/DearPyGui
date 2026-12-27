@@ -12,7 +12,7 @@ import tempfile
 
 
 SCRIPT = Path(__file__).resolve()
-VERSION = "2.3.1+lines.1"
+VERSION = "2.3.1+lines.3"
 KINDS = ("solid", "dashed", "dotted", "dash_dot", "dash_dot_dot")
 
 

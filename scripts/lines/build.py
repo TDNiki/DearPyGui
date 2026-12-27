@@ -4,6 +4,7 @@ import base64
 import csv
 import hashlib
 import io
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "719d068967ace64eb9ff4171f2052a0799fd6c35"
-VERSION = "2.3.1+lines.1"
+VERSION = "2.3.1+lines.3"
 WORK = ROOT / "build" / "lines"
 GIT = ["git", "-c", f"safe.directory={ROOT.as_posix()}"]
 PATCH = ROOT / "scripts/lines/integration.patch"
@@ -39,7 +40,13 @@ def export(dest, baseline, deps):
         if not (src / ".git").exists():
             url = git("config", "-f", dest / ".gitmodules", "--get", f"submodule.{rel}.url")
             git("init", "-q", src)
-            git("-C", src, "fetch", "--depth=1", "--no-tags", url, rev)
+            try:
+                git("-C", src, "fetch", "--depth=1", "--no-tags", url, rev)
+            except subprocess.CalledProcessError:
+                if name != "freetype":
+                    raise
+                git("-C", src, "fetch", "--depth=1", "--no-tags",
+                    "https://github.com/freetype/freetype.git", rev)
             git("-C", src, "checkout", "--detach", rev)
         if git("-C", src, "rev-parse", "HEAD") != rev:
             raise RuntimeError(f"Incorrect dependency {name}: expected {rev}")
@@ -114,8 +121,10 @@ def main():
     parser.add_argument("--source", type=Path, help="Build from an already patched source export")
     parser.add_argument("--jobs", type=int, default=6)
     args = parser.parse_args()
-    if sys.platform != "win32" or sys.maxsize < 2**32 or sys.version_info[:2] not in ((3, 10), (3, 13)):
-        parser.error("Use CPython 3.10 or 3.13 for Windows x64")
+    if (sys.platform != "win32" or sys.maxsize < 2**32 or platform.machine().lower() != "amd64"
+            or sys.implementation.name != "cpython" or not (3, 10) <= sys.version_info[:2] <= (3, 14)
+            or "t" in getattr(sys, "abiflags", "")):
+        parser.error("Use standard CPython 3.10 through 3.14 for Windows x64")
     if not all(shutil.which(x) for x in ["cmake", "cl", "ninja", "fxc"]):
         parser.error("Use the VS x64 developer prompt with CMake, Ninja, MSVC and Windows SDK")
     WORK.mkdir(exist_ok=True, parents=True)

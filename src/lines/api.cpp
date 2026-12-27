@@ -119,13 +119,45 @@ bool prepare(mvLineSeriesConfig& c,PyObject* args,PyObject* kwargs) {
     if(args || get("x") || get("y") || get("source")) ++c.line.revision;
     return true;
 }
+// A pair of plain Python float arrays is the common set_value hot path.
+// Only borrow pointers while holding the GIL, without invoking user code.
+// Fall back for custom numerics, extra channels and buffer exporters.
+static bool copyFloatPair(PyObject* obj,Data& data) {
+#ifndef Py_GIL_DISABLED
+    auto sequence=[](PyObject* value) {
+        return PyList_CheckExact(value) || PyTuple_CheckExact(value);
+    };
+    if(!sequence(obj) || PySequence_Fast_GET_SIZE(obj)!=2) return false;
+    data.resize(2);
+    for(int k=0;k<2;++k) {
+        auto row=PySequence_Fast_GET_ITEM(obj,k);
+        if(!sequence(row)) return false;
+        const Py_ssize_t n=PySequence_Fast_GET_SIZE(row);
+        auto values=PySequence_Fast_ITEMS(row);
+        data[k].reserve(n);
+        for(Py_ssize_t i=0;i<n;++i) {
+            if(!PyFloat_CheckExact(values[i])) return false;
+            data[k].push_back(PyFloat_AS_DOUBLE(values[i]));
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
 void setValue(mvLineSeriesConfig& c,PyObject* obj) {
     if(!c.line.style) {
         *c.value=ToVectVectDouble(obj);
         ++c.line.revision;
         return;
     }
-    auto data=ToVectVectDouble(obj);
+    Data data;
+    try {
+        if(!copyFloatPair(obj,data)) data=ToVectVectDouble(obj);
+    } catch (const std::bad_alloc&) {
+        PyErr_NoMemory();
+        return;
+    }
     if(PyErr_Occurred()) return;
     if(c.line.style && (data.size()<2 || data[0].size()!=data[1].size())) {
         error(PyExc_ValueError,"line_style: x and y must have equal lengths");

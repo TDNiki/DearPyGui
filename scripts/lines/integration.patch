@@ -185,7 +185,23 @@
  
  
  static BYTE gprevious_ime_char;
-@@ -454,12 +455,14 @@
+@@ -236,6 +237,7 @@
+ 		// Timer events can still be caught so here we add a timer so we
+ 		// can continue rendering when catching the WM_TIMER event.
+ 		// Timer is killed in the WM_EXITSIZEMOVE case below.
++		Lines::enterMove();
+ 		SetTimer(hWnd, resizeTimerID, USER_TIMER_MINIMUM, NULL);
+ 		break;
+ 	}
+@@ -250,6 +252,7 @@
+ 	{
+ 		if (wParam == resizeTimerID)
+ 		{
++			Lines::timerFrame();
+ 			// TODO: we probably need a separate mutex for ApplyViewportParms
+ 			std::lock_guard lk(GContext->mutex);
+ 			ApplyViewportParms(*viewport);
+@@ -454,15 +457,21 @@
  	ImGui_ImplWin32_Shutdown();
  	::DestroyWindow(viewportData->handle);
  	::UnregisterClass(viewportData->wc.lpszClassName, viewportData->wc.hInstance);
@@ -197,10 +213,17 @@
  mvRenderFrame()
  {
 -	if (!mvPrerender(*GContext->viewport))
++	Lines::frameStart();
 +	if (Lines::deviceLost() || !mvPrerender(*GContext->viewport))
  		return;
++	Lines::frameReady();
  	Render();
++	Lines::frameDrawn();
  	present(GContext->graphics, GContext->viewport->clearColor, GContext->viewport->vsync);
++	Lines::afterPresent();
+ }
+ 
+ void
 --- a/src/mvGraphics_win32.cpp
 +++ b/src/mvGraphics_win32.cpp
 @@ -1,6 +1,7 @@
@@ -222,7 +245,7 @@
  
  	UINT createDeviceFlags = 0;
  	D3D_FEATURE_LEVEL featureLevel;
-@@ -206,10 +211,15 @@
+@@ -206,10 +211,16 @@
  	graphicsData->deviceContext->OMSetRenderTargets(1, &graphicsData->target, nullptr);
  	graphicsData->deviceContext->ClearRenderTargetView(graphicsData->target, clearColor);
  	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
@@ -231,6 +254,7 @@
  	static UINT presentFlags = 0;
 -	if (graphicsData->swapChain->Present(vsync ? 1 : 0, presentFlags) == DXGI_STATUS_OCCLUDED)
 -	{
++	Lines::beforePresent();
 +	HRESULT hr = graphicsData->swapChain->Present(vsync ? 1 : 0, presentFlags);
 +    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
 +        { Lines::lost(); StopRendering(); }

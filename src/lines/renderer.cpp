@@ -9,17 +9,14 @@
 
 namespace Lines {
 Metrics metrics;
-struct Axis {
-    double min,max,first,last;
+struct Axis : AxisSpan {
     ImPlotTransform transform;
     void* data;
-    Axis(const ImPlotAxis& a):min(a.ScaleMin),max(a.ScaleMax),first(a.PixelMin),last(a.PixelMax),
+    Axis(const ImPlotAxis& a):AxisSpan{a.ScaleMin,a.ScaleMax,a.PixelMin,a.PixelMax},
         transform(a.TransformForward),data(a.TransformData) {}
-    double scale() const { return (last-first)/(max-min); }
     double operator()(double v) const {return first+((transform?transform(v,data):v)-min)*scale();}
     bool sameScale(const Axis& a) const {
-        return transform==a.transform && data==a.data &&
-            std::abs(scale()-a.scale())<=1e-10*std::abs(scale());
+        return transform==a.transform && data==a.data && preservesPhase(a,transform==nullptr);
     }
     bool operator==(const Axis& a) const {
         return min==a.min && max==a.max && first==a.first && last==a.last &&
@@ -46,6 +43,35 @@ static std::atomic<bool> retryRequested{false};
 static std::atomic<bool> removed{false};
 static std::atomic<unsigned long long> blocked{0};
 static Metrics published;
+static Workspace scratch;
+using Clock=std::chrono::steady_clock;
+static double ms(Clock::time_point a,Clock::time_point b) {
+    return std::chrono::duration<double,std::milli>(b-a).count();
+}
+// WM_TIMER can render additional frames while DispatchMessage is blocked
+// in the modal move/size loop. Measure the outer Python call separately.
+struct Timing {
+    Clock::time_point start,ready,drawn,present;
+    unsigned long long moves=0,timers=0;
+};
+static Timing timing;
+static double preMs=0,sceneMs=0,submitMs=0,presentMs=0;
+static unsigned long long moves=0,timers=0;
+void enterMove() { ++timing.moves; }
+void timerFrame() { ++timing.timers; }
+void frameStart() { timing.start=Clock::now(); }
+void frameReady() { timing.ready=Clock::now(); }
+void frameDrawn() { timing.drawn=Clock::now(); }
+void beforePresent() { timing.present=Clock::now(); }
+void afterPresent() {
+    auto end=Clock::now();
+    std::lock_guard lk(GContext->mutex);
+    preMs=ms(timing.start,timing.ready);
+    sceneMs=ms(timing.ready,timing.drawn);
+    submitMs=ms(timing.drawn,timing.present);
+    presentMs=ms(timing.present,end);
+    moves=timing.moves; timers=timing.timers;
+}
 bool deviceLost() {return removed;}
 void occluded() {++blocked;}
 static double cpu=0;
@@ -69,7 +95,7 @@ static bool reserve(size_t need,Cache* old) {
         if(!victim) return false;
         total-=victim->bytes;
         victim->buffer.reset();
-        victim->data.clear();
+        Data().swap(victim->data);
         std::vector<double>().swap(victim->offsets);
         victim->bytes=0;
         ++metrics.evictions;
@@ -77,7 +103,10 @@ static bool reserve(size_t need,Cache* old) {
     return true;
 }
 static void release() {
-    for(auto& w:entries) if(auto c=w.lock()) {c->buffer.reset();c->bytes=0;c->data.clear();c->offsets.clear();}
+    for(auto& w:entries) if(auto c=w.lock()) {
+        c->buffer.reset();c->bytes=0;Data().swap(c->data);std::vector<double>().swap(c->offsets);
+    }
+    scratch=Workspace{};
     icons.clear();
 #ifdef _WIN32
     DX::reset();
@@ -86,6 +115,7 @@ static void release() {
 void reset() {
     release(); entries.clear(); removed=false; retryRequested=false; preparedFrame=-1;
     metrics={}; published={};blocked=0; cpu=0; failure="";
+    timing={}; preMs=sceneMs=submitMs=presentMs=0; moves=timers=0;
 }
 void lost() {std::lock_guard lk(GContext->mutex);removed=true;failure="device_lost";release();}
 void retry() {retryRequested=true;}
@@ -97,13 +127,18 @@ void finish() {
     std::lock_guard lk(GContext->mutex);
     metrics.cpuMs=cpu;
     published=metrics;
+    metrics.geometryMs=metrics.uploadMs=0;
     cpu=0;
 }
 PyObject* stats() {
-    return Py_BuildValue("{s:K,s:K,s:K,s:K,s:d,s:d,s:K,s:K,s:K}",
+    return Py_BuildValue("{s:K,s:K,s:K,s:K,s:d,s:d,s:K,s:K,s:K,s:K,s:K,s:K,s:d,s:d,s:d,s:d,s:d,s:d,s:K,s:K}",
         "uploads",published.uploads,"draws",published.draws,"evictions",published.evictions,
         "cache_bytes",static_cast<unsigned long long>(used()),"cpu_ms",published.cpuMs,
-        "gpu_ms",published.gpuMs,"gpu_samples",published.gpuSamples,"disjoint",published.disjoint,"occluded",blocked.load());
+        "gpu_ms",published.gpuMs,"gpu_samples",published.gpuSamples,"disjoint",published.disjoint,"occluded",blocked.load(),
+        "buffer_creates",published.creates,"buffer_reuses",published.discards,"uploaded_bytes",published.uploadedBytes,
+        "geometry_ms",published.geometryMs,"upload_ms",published.uploadMs,
+        "prerender_ms",preMs,"scene_ms",sceneMs,"submit_ms",submitMs,"present_ms",presentMs,
+        "move_loops",moves,"timer_frames",timers);
 }
 
 void plot(const char* label,const mvLineSeriesConfig& config) {
@@ -153,7 +188,7 @@ bool icon(ImDrawList& dl,ImGuiID id,ImRect rect,ImU32 col) {
     auto& i=it->second;
     Segment seg{rect.Min.x,rect.GetCenter().y,rect.GetWidth(),0,0,First|Last};
     Handle handle;
-    if(!DX::upload(handle,&seg,1)) return false;
+    if(!DX::upload(handle,&seg,1,1)) return false;
     DX::enqueue(dl,handle,i.style,i.width,dpi,col);
     return true;
 #else
@@ -178,6 +213,7 @@ static bool update(const mvLineSeriesConfig& config) {
     bool changed=!valid || cache->revision!=state.revision ||
                  (config.value.use_count()>1 && !same(cache->data,data));
     if(changed || !(cache->x==x && cache->y==y)) {
+        auto start=Clock::now();
         double base=0;
         if(valid && x.sameScale(cache->x) && y.sameScale(cache->y)) {
             auto pos=changed?anchor(cache->data,data):0;
@@ -186,18 +222,44 @@ static bool update(const mvLineSeriesConfig& config) {
         size_t n=(std::min)(data[0].size(),data[1].size());
         if(n>budget/(3*sizeof(double))) return false;
         double pad=16*dpi;
-        auto mesh=tessellate(data,[&](double u,double v){return Point{x(u),y(v)};},dpi,base,
+        const double sx=x.scale(), sy=y.scale();
+        auto project=[&](double u,double v) {
+            return Point{x.first+((x.transform?x.transform(u,x.data):u)-x.min)*sx,
+                         y.first+((y.transform?y.transform(v,y.data):v)-y.min)*sy};
+        };
+        // Keep only a bounded working set between series. Large traces use
+        // their own temporary storage, released as soon as the upload ends.
+        Workspace local;
+        auto& work=n<=65536?scratch:local;
+        tessellateInto(work,data,project,dpi,base,
             {p.PlotRect.Min.x-pad,p.PlotRect.Min.y-pad},{p.PlotRect.Max.x+pad,p.PlotRect.Max.y+pad});
+        auto& mesh=work.mesh;
+        const size_t count=mesh.segments.size();
+        // Preserve the allocation through zoom without billing invisible data
+        // for the full input length when the visible subset is small.
+        const size_t capacity=count<n && count*3>=n?n:count;
         size_t bytes=(data[0].size()+data[1].size()+mesh.offsets.size())*sizeof(double)
-                    +mesh.segments.size()*sizeof(Segment);
+                    +capacity*sizeof(Segment);
         if(!reserve(bytes,cache.get())) return false;
-        Handle handle;
-        if(!mesh.segments.empty() && !DX::upload(handle,mesh.segments.data(),mesh.segments.size())) return false;
         if(!cache) {cache=std::make_shared<Cache>(x,y,dpi);entries.push_back(cache);}
-        if(changed) cache->data=Data{data[0],data[1]};
+        auto upload=Clock::now();
+        metrics.geometryMs+=ms(start,upload);
+        if(count) {
+            if(!DX::upload(cache->buffer,mesh.segments.data(),count,capacity)) return false;
+        } else cache->buffer.reset();
+        metrics.uploadMs+=ms(upload,Clock::now());
+        if(changed) {
+            cache->data.resize(2);
+            for(size_t i=0;i<2;++i) {
+                if(cache->data[i].size()!=data[i].size()) std::vector<double>(data[i]).swap(cache->data[i]);
+                else std::copy(data[i].begin(),data[i].end(),cache->data[i].begin());
+            }
+        }
         cache->x=x;cache->y=y;cache->dpi=dpi;
         cache->revision=state.revision;cache->bytes=bytes;
-        cache->buffer=std::move(handle);cache->offsets=std::move(mesh.offsets);
+        if(cache->offsets.size()!=n) std::vector<double>(mesh.offsets).swap(cache->offsets);
+        else std::copy(mesh.offsets.begin(),mesh.offsets.end(),cache->offsets.begin());
+        if(mesh.segments.capacity()>262144) std::vector<Segment>().swap(mesh.segments);
         ++metrics.uploads;
     }
     cache->frame=ImGui::GetFrameCount();
@@ -220,7 +282,7 @@ bool emit(const ImPlotNextItemData& s) {
         }
     } catch(const std::bad_alloc&) {ok=false;}
     cpu+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
-    if(!ok) {state.reason="buffer_error";icons.erase(id);}
+    if(!ok) {state.cache.reset();state.reason="buffer_error";icons.erase(id);}
     return ok;
 #else
     return false;
