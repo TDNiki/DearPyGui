@@ -15,10 +15,12 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "719d068967ace64eb9ff4171f2052a0799fd6c35"
-VERSION = "2.3.1+lines.3"
+VERSION = "2.3.1+plots.1rc1"
 WORK = ROOT / "build" / "lines"
 GIT = ["git", "-c", f"safe.directory={ROOT.as_posix()}"]
 PATCH = ROOT / "scripts/lines/integration.patch"
+PLOT_PATCH = ROOT / "scripts/lines/plot.patch"
+GENERATOR = ROOT / "scripts/lines/generate.py"
 
 
 def git(*args):
@@ -61,7 +63,9 @@ def export(dest, baseline, deps):
                     archive.extractall(dest / rel)
     if not baseline:
         git("apply", "--ignore-space-change", "--directory", dest.relative_to(ROOT).as_posix(), PATCH)
-        shutil.copytree(ROOT / "src/lines", dest / "src/lines")
+        git("apply", "--ignore-space-change", "--directory", dest.relative_to(ROOT).as_posix(), PLOT_PATCH)
+        for directory in ("src/lines", "src/plots"):
+            shutil.copytree(ROOT / directory, dest / directory, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
 
 def wheel(src, binary, abi, baseline=False):
@@ -93,12 +97,21 @@ def wheel(src, binary, abi, baseline=False):
         start = text.rfind(b"ALTERNATIVE A")
         if start >= 0:
             files[f"{info}/licenses/{path.name}.txt"] = text[start:]
-    files[f"{info}/revision.txt"] = (f"DPG {BASE}\n" + ("" if baseline else
-        f"line_style API 1\npatch SHA256 {hashlib.sha256(PATCH.read_bytes()).hexdigest()}\n")).encode()
+    revision = [f"package {version}", f"DPG {BASE}", f"ABI {tag}"]
+    for dependency in ("imgui", "implot", "freetype"):
+        revision.append(dependency + " " + git("rev-parse", f"{BASE}:thirdparty/{dependency}"))
     if not baseline:
-        for path in sorted((src / "src/lines").iterdir()):
-            stamp = hashlib.sha256(path.read_bytes()).hexdigest()
-            files[f"{info}/revision.txt"] += f"{path.name} SHA256 {stamp}\n".encode()
+        revision.extend(["line_style API 1", "plot API 0 (release candidate)"])
+        for path in (PATCH, PLOT_PATCH, GENERATOR):
+            revision.append(f"{path.name} SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}")
+        for folder in ("src/lines", "src/plots"):
+            for path in sorted((src / folder).iterdir()):
+                if path.is_file():
+                    stamp = hashlib.sha256(path.read_bytes()).hexdigest()
+                    revision.append(f"{folder}/{path.name} SHA256 {stamp}")
+        for name in ("dearpygui.py", "_dearpygui.pyi", "type_info.py", "_dearpygui.pyd"):
+            revision.append(f"{name} SHA256 " + hashlib.sha256(files["dearpygui/" + name]).hexdigest())
+    files[f"{info}/revision.txt"] = ("\n".join(revision)+"\n").encode()
     record = io.StringIO()
     writer = csv.writer(record)
     for name, data in files.items():
@@ -111,6 +124,10 @@ def wheel(src, binary, abi, baseline=False):
             archive.writestr(zipfile.ZipInfo(name), data, zipfile.ZIP_DEFLATED)
     result = hashlib.sha256(target.read_bytes()).hexdigest()
     target.with_suffix(".whl.sha256").write_text(f"{result}  {target.name}\n", encoding="ascii")
+    with zipfile.ZipFile(target) as packed:
+        for name in ("dearpygui.py", "_dearpygui.pyi", "type_info.py"):
+            if packed.read("dearpygui/" + name) != (src / "dearpygui" / name).read_bytes():
+                raise RuntimeError(f"Generated binding mismatch: {name}")
     print(target, result)
 
 
@@ -145,6 +162,8 @@ def main():
                     f"-DMV_PY_VERSION=3.{sys.version_info.minor}", f"-DPython_ROOT_DIR={sys.base_prefix}"],
                    check=True)
     subprocess.run(["cmake", "--build", dest / "obj", "--parallel", str(args.jobs)], check=True)
+    if not args.baseline:
+        subprocess.run([sys.executable, "-I", GENERATOR, dest], check=True)
     wheel(dest, dest / "cmake-build-local/DearPyGui/_dearpygui.pyd", abi, args.baseline)
 
 

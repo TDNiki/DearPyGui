@@ -2,6 +2,7 @@
 #include "mvPlotting.h"
 #include "mvContext.h"
 #include "backend.h"
+#include "plots/scales.h"
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -12,15 +13,16 @@ Metrics metrics;
 struct Axis : AxisSpan {
     ImPlotTransform transform;
     void* data;
-    Axis(const ImPlotAxis& a):AxisSpan{a.ScaleMin,a.ScaleMax,a.PixelMin,a.PixelMax},
-        transform(a.TransformForward),data(a.TransformData) {}
+    unsigned long long revision;
+    Axis(const ImPlotAxis& a,int slot):AxisSpan{a.ScaleMin,a.ScaleMax,a.PixelMin,a.PixelMax},
+        transform(a.TransformForward),data(a.TransformData),revision(plots::transform_revision(slot)) {}
     double operator()(double v) const {return first+((transform?transform(v,data):v)-min)*scale();}
     bool sameScale(const Axis& a) const {
-        return transform==a.transform && data==a.data && preservesPhase(a,transform==nullptr);
+        return revision==a.revision && transform==a.transform && data==a.data && preservesPhase(a,transform==nullptr);
     }
     bool operator==(const Axis& a) const {
         return min==a.min && max==a.max && first==a.first && last==a.last &&
-               transform==a.transform && data==a.data;
+               transform==a.transform && data==a.data && revision==a.revision;
     }
 };
 struct Cache {
@@ -28,7 +30,8 @@ struct Cache {
     float dpi;
     Data data;
     std::vector<double> offsets;
-    unsigned long long revision;
+    unsigned long long revision=0, generation=0, first=0;
+    size_t channel=0;
     size_t bytes=0;
     int frame=0;
     Handle buffer;
@@ -38,6 +41,7 @@ struct Icon {Style style;float width;};
 static std::unordered_map<ImGuiID,Icon> icons;
 static std::vector<std::weak_ptr<Cache>> entries;
 static const mvLineSeriesConfig* current=nullptr;
+static Trace* currentTrace=nullptr;
 static float dpi=1;
 static std::atomic<bool> retryRequested{false};
 static std::atomic<bool> removed{false};
@@ -141,22 +145,33 @@ PyObject* stats() {
         "move_loops",moves,"timer_frames",timers);
 }
 
-void plot(const char* label,const mvLineSeriesConfig& config) {
+static ImPlotPoint tracePoint(int i,void* raw) {
+    const auto& t=*static_cast<Trace*>(raw);
+    return {t[0][i],t[1][i]};
+}
+void plot(const char* label,const mvLineSeriesConfig& config,Trace* trace) {
     const auto& d=*config.value;
     if(d.size()<2) return;
     const auto& style=*config.line.style;
-    bool native=!style.kind && !style.width && !style.round && style.aa<0 && d[0].size()>1;
+    const size_t n=trace?trace->count:(std::min)(d[0].size(),d[1].size());
+    auto submit=[&]() {
+        if(trace) ImPlot::PlotLineG(label,tracePoint,trace,int(n),config.flags);
+        else ImPlot::PlotLine(label,d[0].data(),d[1].data(),int(n),config.flags);
+    };
+    bool native=!style.kind && !style.width && !style.round && style.aa<0 && n>1;
     if(native) {
         bool distinct=false;
-        for(size_t i=0;i<(std::min)(d[0].size(),d[1].size());++i) {
-            if(!std::isfinite(d[0][i]) || !std::isfinite(d[1][i])) {native=false;break;}
-            distinct|=d[0][i]!=d[0][0] || d[1][i]!=d[1][0];
+        const double x0=trace?(*trace)[0][0]:d[0][0],y0=trace?(*trace)[1][0]:d[1][0];
+        for(size_t i=0;i<n;++i) {
+            const double x=trace?(*trace)[0][i]:d[0][i],y=trace?(*trace)[1][i]:d[1][i];
+            if(!std::isfinite(x) || !std::isfinite(y)) {native=false;break;}
+            distinct|=x!=x0 || y!=y0;
         }
         native&=distinct;
     }
     config.line.native=native;
     if(native) {
-        ImPlot::PlotLine(label,d[0].data(),d[1].data(),int((std::min)(d[0].size(),d[1].size())),config.flags);
+        submit();
         return;
     }
     if(preparedFrame!=ImGui::GetFrameCount()) {
@@ -170,7 +185,9 @@ void plot(const char* label,const mvLineSeriesConfig& config) {
     }
     config.line.reason=failure;
     current=*failure?nullptr:&config;
-    ImPlot::PlotLine(label,d[0].data(),d[1].data(),int((std::min)(d[0].size(),d[1].size())),config.flags);
+    currentTrace=trace;
+    submit();
+    currentTrace=nullptr;
     current=nullptr;
 }
 void registerIcon(ImGuiID id) {
@@ -208,18 +225,23 @@ static bool update(const mvLineSeriesConfig& config) {
     const auto& data=*config.value;
     auto& cache=state.cache;
     auto& p=*ImPlot::GetCurrentPlot();
-    Axis x(p.Axes[p.CurrentX]),y(p.Axes[p.CurrentY]);
-    bool valid=cache && cache->bytes && cache->dpi==dpi;
-    bool changed=!valid || cache->revision!=state.revision ||
-                 (config.value.use_count()>1 && !same(cache->data,data));
+    Axis x(p.Axes[p.CurrentX],p.CurrentX),y(p.Axes[p.CurrentY],p.CurrentY);
+    const auto* trace=currentTrace;
+    const auto revision=trace?trace->revision:state.revision;
+    bool valid=cache && cache->bytes && cache->dpi==dpi &&
+               cache->generation==(trace?trace->generation:0) &&
+               cache->channel==(trace?trace->channel:0);
+    bool changed=!valid || cache->revision!=revision ||
+                 (!trace && config.value.use_count()>1 && !same(cache->data,data));
     if(changed || !(cache->x==x && cache->y==y)) {
         auto start=Clock::now();
         double base=0;
         if(valid && x.sameScale(cache->x) && y.sameScale(cache->y)) {
-            auto pos=changed?anchor(cache->data,data):0;
+            auto pos=trace ? trace->anchorIndex(cache->first,cache->offsets.size())
+                           : changed ? anchor(cache->data,data) : 0;
             if(pos<cache->offsets.size()) base=cache->offsets[pos];
         }
-        size_t n=(std::min)(data[0].size(),data[1].size());
+        size_t n=trace?trace->count:(std::min)(data[0].size(),data[1].size());
         if(n>budget/(3*sizeof(double))) return false;
         double pad=16*dpi;
         const double sx=x.scale(), sy=y.scale();
@@ -231,14 +253,15 @@ static bool update(const mvLineSeriesConfig& config) {
         // their own temporary storage, released as soon as the upload ends.
         Workspace local;
         auto& work=n<=65536?scratch:local;
-        tessellateInto(work,data,project,dpi,base,
-            {p.PlotRect.Min.x-pad,p.PlotRect.Min.y-pad},{p.PlotRect.Max.x+pad,p.PlotRect.Max.y+pad});
+        Point lo{p.PlotRect.Min.x-pad,p.PlotRect.Min.y-pad},hi{p.PlotRect.Max.x+pad,p.PlotRect.Max.y+pad};
+        if(trace) tessellateInto(work,*trace,project,dpi,base,lo,hi);
+        else tessellateInto(work,data,project,dpi,base,lo,hi);
         auto& mesh=work.mesh;
         const size_t count=mesh.segments.size();
         // Preserve the allocation through zoom without billing invisible data
         // for the full input length when the visible subset is small.
         const size_t capacity=count<n && count*3>=n?n:count;
-        size_t bytes=(data[0].size()+data[1].size()+mesh.offsets.size())*sizeof(double)
+        size_t bytes=((trace?0:data[0].size()+data[1].size())+mesh.offsets.size())*sizeof(double)
                     +capacity*sizeof(Segment);
         if(!reserve(bytes,cache.get())) return false;
         if(!cache) {cache=std::make_shared<Cache>(x,y,dpi);entries.push_back(cache);}
@@ -248,7 +271,7 @@ static bool update(const mvLineSeriesConfig& config) {
             if(!DX::upload(cache->buffer,mesh.segments.data(),count,capacity)) return false;
         } else cache->buffer.reset();
         metrics.uploadMs+=ms(upload,Clock::now());
-        if(changed) {
+        if(changed && !trace) {
             cache->data.resize(2);
             for(size_t i=0;i<2;++i) {
                 if(cache->data[i].size()!=data[i].size()) std::vector<double>(data[i]).swap(cache->data[i]);
@@ -256,7 +279,10 @@ static bool update(const mvLineSeriesConfig& config) {
             }
         }
         cache->x=x;cache->y=y;cache->dpi=dpi;
-        cache->revision=state.revision;cache->bytes=bytes;
+        cache->revision=revision;cache->bytes=bytes;
+        cache->generation=trace?trace->generation:0;
+        cache->first=trace?trace->first:0;
+        cache->channel=trace?trace->channel:0;
         if(cache->offsets.size()!=n) std::vector<double>(mesh.offsets).swap(cache->offsets);
         else std::copy(mesh.offsets.begin(),mesh.offsets.end(),cache->offsets.begin());
         if(mesh.segments.capacity()>262144) std::vector<Segment>().swap(mesh.segments);

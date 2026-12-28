@@ -12,7 +12,7 @@ import tempfile
 
 
 SCRIPT = Path(__file__).resolve()
-VERSION = "2.3.1+lines.3"
+VERSION = "2.3.1+plots.1rc1"
 KINDS = ("solid", "dashed", "dotted", "dash_dot", "dash_dot_dot")
 
 
@@ -28,6 +28,17 @@ def smoke(window, numpy):
     result = dict(version=version("dearpygui"), api=d.get_line_style_api_version())
     if result["version"] != VERSION or result["api"] != 1:
         raise RuntimeError(f"Unexpected installation: {result}")
+    import inspect
+    result.update(module=d.__file__, binary=native.__file__, plot_api=d.get_plot_api_version())
+    if result["plot_api"] != 0:
+        raise RuntimeError("Unexpected plot API level")
+    for func, required in [(d.add_plot, "mouse_text_always"), (d.plot, "mouse_text_always"),
+                           (d.add_line_series, "no_legend"), (d.add_shade_series, "reference"),
+                           (d.add_drag_payload, "plot_source"), (d.drag_payload, "plot_source"),
+                           (d.set_axis_ticks, "keep_default"), (d.plot_to_pixels, "frame"),
+                           (d.append_series_data, "expected_revision")]:
+        if required not in inspect.signature(func).parameters:
+            raise RuntimeError(f"{func.__name__} is missing {required}")
     x = [0., 1., 2.]
     if numpy:
         import numpy as np

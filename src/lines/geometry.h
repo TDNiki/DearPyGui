@@ -8,6 +8,32 @@
 namespace Lines {
 using Data = std::vector<std::vector<double>>;
 struct Point { double x, y; };
+
+// Immutable view into the producer's ring. The optional X array is omitted for
+// a uniform grid. Logical indices work across a physical wrap in either case.
+struct Trace {
+    const double *x, *y;
+    size_t capacity, count;
+    unsigned long long first, revision, generation;
+    size_t channel;
+    double origin, step;
+    struct Column {
+        const Trace& owner;
+        const double* samples;
+        size_t size() const { return owner.count; }
+        double operator[](size_t i) const {
+            const auto index=owner.first+i;
+            return samples ? samples[index%owner.capacity] : owner.origin+double(index)*owner.step;
+        }
+    };
+    Column operator[](size_t c) const { return {*this,c ? y : x}; }
+    // Equal values and repeating patterns cannot identify retained samples.
+    // Return a sentinel outside the cached array when there is no overlap.
+    size_t anchorIndex(unsigned long long oldFirst,size_t oldCount) const {
+        if(first<oldFirst || first-oldFirst>=oldCount || count==0) return oldCount;
+        return size_t(first-oldFirst);
+    }
+};
 struct Segment {
     float x, y, dx, dy; // physical pixels
     float start, flags; // logical distance modulo lcm(12,6,18,22)
@@ -21,15 +47,18 @@ struct AxisSpan {
     bool preservesPhase(const AxisSpan& old, bool linear) const {
         const double current=scale(), previous=old.scale();
         if(!std::isfinite(current) || !std::isfinite(previous) || current==0) return false;
-        if(std::abs(current-previous)<=1e-10*std::abs(current)) return true;
+        if(std::abs(current-previous)<=4*std::numeric_limits<double>::epsilon()*std::abs(current)) return true;
 
-        // set_axis_limits stores both ends as floats. A translation can therefore
-        // change the apparent span even if the requested duration is constant.
+        // A translation may perturb the measured span through cancellation.
+        // Only use the former float tolerance for genuinely float-valued ends.
         if(!linear || last-first!=old.last-old.first ||
            !((min>old.min && max>old.max) || (min<old.min && max<old.max))) return false;
         const double error=std::abs((max-min)-(old.max-old.min));
-        const double rounding=0.5*std::numeric_limits<float>::epsilon()*
-            (std::abs(min)+std::abs(max)+std::abs(old.min)+std::abs(old.max));
+        auto ulp=[](double v) { return std::abs(std::nextafter(v,0.)-v); };
+        double rounding=0.5*(ulp(min)+ulp(max)+ulp(old.min)+ulp(old.max));
+        if(min==float(min) && max==float(max) && old.min==float(old.min) && old.max==float(old.max))
+            rounding=0.5*std::numeric_limits<float>::epsilon()*
+                (std::abs(min)+std::abs(max)+std::abs(old.min)+std::abs(old.max));
         // Bound the uncertainty in screen space too, even for large timestamps.
         return error<=rounding && error*std::abs(current)<=0.25;
     }
@@ -121,8 +150,8 @@ inline void clipSpan(std::vector<Segment>& out, Point a, Point b, double dx, dou
 
 // One forward pass. Distance is accumulated before clipping, including
 // invisible portions of the curve. A gap ends the run and its phase.
-template<class Transform>
-void tessellateInto(Workspace& work,const Data& data,Transform project,double dpi,
+template<class Samples,class Transform>
+void tessellateInto(Workspace& work,const Samples& data,Transform project,double dpi,
                     double initial,Point lo,Point hi) {
     auto& mesh=work.mesh;
     auto& out=mesh.segments;

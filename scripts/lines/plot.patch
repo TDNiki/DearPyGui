@@ -1,0 +1,2208 @@
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -39,6 +39,10 @@
+         "mvFontItems.cpp"
+         "mvColors.cpp"
+         "mvPlotting.cpp"
++        "plots/frame.cpp"
++        "plots/stream.cpp"
++        "plots/events.cpp"
++        "plots/scales.cpp"
+         "mvContainers.cpp"
+ 
+         "mvCallbackRegistry.cpp"
+--- a/src/dearpygui.cpp
++++ b/src/dearpygui.cpp
+@@ -518,9 +518,24 @@
+ 	mvUUID before = 0;
+ 	std::string alias;
+ 
++	if (!GContext) return PyErr_Format(PyExc_RuntimeError,"No Dear PyGui context");
++    mvPySafeLockGuard construction_lock(GContext->mutex);
++    if (!plots::stream_validate(nullptr, kwargs) || !plots::validate_plot_format(type, kwargs))
++        return nullptr;
+ 	PreFetchItemInfo(&id, &parent, &before, &alias, args, kwargs);
+-
+-	// generate id if not specified
++	if (!plots::validate_parent(type, parent)) return nullptr;
++
++    if (type == mvAppItemType::mvPlotAxis) {
++        if (PyTuple_GET_SIZE(args) < 1) return PyErr_Format(PyExc_TypeError,"Expected axis");
++        long slot=PyLong_AsLong(PyTuple_GET_ITEM(args,0));
++        if (PyErr_Occurred()) return nullptr;
++        if (slot<0 || slot>=ImAxis_COUNT) return PyErr_Format(PyExc_ValueError,"Invalid axis slot");
++        auto scale=kwargs?PyDict_GetItemString(kwargs,"scale"):nullptr;
++        if (scale && slot>=ImAxis_Y1 && PyLong_AsLong(scale)==ImPlotScale_Time)
++            return PyErr_Format(PyExc_ValueError,"Time is only supported on X");
++        if (PyErr_Occurred()) return nullptr;
++    }
++    // generate id if not specified
+ 	if (id == 0)
+ 		id = GenerateUUID();
+ 
+@@ -555,7 +570,10 @@
+ 	if(!GContext->IO.skipKeywordArgs)
+ 		item->handleKeywordArgs(kwargs, command);
+ 
+-	AddItemWithRuntimeChecks((*GContext->itemRegistry), item, parent, before);
++    if (PyErr_Occurred() || !AddItemWithRuntimeChecks((*GContext->itemRegistry), item, parent, before)) {
++        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError,"Unable to add item");
++        return nullptr;
++    }
+ 
+ 	GContext->itemRegistry->allItems[id] = item.get();
+ 
+@@ -581,7 +599,13 @@
+ 	MV_ITEM_TYPES
+ 	#undef X
+ 
+-	methods.push_back({"get_line_style_api_version", [](PyObject*,PyObject*) { return PyLong_FromLong(1); }, METH_NOARGS, nullptr});
++	methods.push_back({"_plot", plot_dispatch, METH_VARARGS, nullptr});
++    methods.push_back({"_generate_plot_bindings", plot_generate_bindings, METH_O, nullptr});
++    MV_ADD_COMMAND(get_plot_api_version);
++    #define PLOT_COMMAND(name,...) MV_ADD_COMMAND(name)
++    #include "plots/commands.inc"
++    #undef PLOT_COMMAND
++    methods.push_back({"get_line_style_api_version", [](PyObject*,PyObject*) { return PyLong_FromLong(1); }, METH_NOARGS, nullptr});
+     methods.push_back({"get_line_style_status", line_style_status, METH_O, nullptr});
+     methods.push_back({"retry_line_style_renderer", [](PyObject*,PyObject*) { Lines::retry(); return GetPyNone(); }, METH_NOARGS, nullptr});
+     methods.push_back({"get_line_style_metrics", [](PyObject*,PyObject*) { mvPySafeLockGuard lk(GContext->mutex); return Lines::stats(); }, METH_NOARGS, nullptr});
+--- a/src/dearpygui_commands.h
++++ b/src/dearpygui_commands.h
+@@ -1,4 +1,8 @@
++#include "plots/frame.h"
++#include "plots/scales.h"
++#include "plots/events.h"
+ #include "mvAppItemCommons.h"
++#include "plots/stream.h"
+ #include "mvFontManager.h"
+ #include "mvItemRegistry.h"
+ #include <ImGuiFileDialog.h>
+@@ -39,22 +43,29 @@
+ 		return nullptr;
+ 	}
+ 
+-	if (source > 15)
++	if (PyErr_Occurred())
++		return nullptr;
++	if (!source && PyUnicode_Check(sourceraw))
++	{
++		PyErr_SetObject(PyExc_KeyError, sourceraw);
++		return nullptr;
++	}
++	// Only built-in indices may bypass item lookup. A DPG UUID is never
++	// itself a user-defined ImPlot colormap index.
++	if (source > ImPlotColormap_Greys)
+ 	{
+ 		auto asource = GetItem(*GContext->itemRegistry, source);
+-		if (asource == nullptr)
++		if (!asource)
+ 		{
+-			mvThrowPythonError(mvErrorCode::mvItemNotFound, "bind_colormap",
+-				"Source Item not found: " + std::to_string(source), nullptr);
++			PyErr_SetObject(PyExc_KeyError, sourceraw);
+ 			return nullptr;
+ 		}
+-
+-		if (asource->type == mvAppItemType::mvColorMap)
+-		{
+-			mvColorMap* colormap = static_cast<mvColorMap*>(asource);
+-			source = colormap->configData.colorMap;
+-		}
+-	}
++		if (asource->type != mvAppItemType::mvColorMap)
++			return PyErr_Format(PyExc_ValueError, "Expected a colormap item");
++		source = static_cast<mvColorMap*>(asource)->configData.colorMap;
++	}
++	if (source >= static_cast<mvUUID>(ImPlot::GetColormapCount()))
++		return PyErr_Format(PyExc_ValueError, "Invalid colormap index");
+ 
+ 	if (aitem->type == mvAppItemType::mvPlot)
+ 	{
+@@ -1023,8 +1034,8 @@
+ set_axis_limits_constraints(PyObject* self, PyObject* args, PyObject* kwargs)
+ {
+ 	PyObject* axisraw;
+-	float vmin;
+-	float vmax;
++	double vmin;
++	double vmax;
+ 	auto tag = "set_axis_limits_constraints";
+ 
+ 	if (!Parse((GetParsers())[tag], args, kwargs, __FUNCTION__, &axisraw, &vmin, &vmax))
+@@ -1050,8 +1061,9 @@
+ 	}
+ 
+ 	mvPlotAxis* graph = static_cast<mvPlotAxis*>(aplot);
++	if (!plots::validate_limits(*graph, vmin, vmax, 1)) return nullptr;
+ 	graph->configData.setLimitsRange = true;
+-	graph->configData.constraints_range = ImVec2(vmin, vmax);
++	graph->configData.constraints_range = ImPlotPoint(vmin, vmax);
+ 	return GetPyNone();
+ }
+ 
+@@ -1092,8 +1104,8 @@
+ set_axis_zoom_constraints(PyObject* self, PyObject* args, PyObject* kwargs)
+ {
+ 	PyObject* axisraw;
+-	float vmin;
+-	float vmax;
++	double vmin;
++	double vmax;
+ 	auto tag = "set_axis_zoom_constraints";
+ 
+ 	if (!Parse((GetParsers())[tag], args, kwargs, __FUNCTION__, &axisraw, &vmin, &vmax))
+@@ -1119,8 +1131,9 @@
+ 	}
+ 
+ 	mvPlotAxis* graph = static_cast<mvPlotAxis*>(aplot);
++	if (!plots::validate_limits(*graph, vmin, vmax, 2)) return nullptr;
+ 	graph->configData.setZoomRange = true;
+-	graph->configData.zoom_range = ImVec2(vmin, vmax);
++	graph->configData.zoom_range = ImPlotPoint(vmin, vmax);
+ 	return GetPyNone();
+ }
+ 
+@@ -1163,8 +1176,8 @@
+ set_axis_limits(PyObject* self, PyObject* args, PyObject* kwargs)
+ {
+ 	PyObject* axisraw;
+-	float ymin;
+-	float ymax;
++	double ymin;
++	double ymax;
+ 
+ 	if (!Parse((GetParsers())["set_axis_limits"], args, kwargs, __FUNCTION__, &axisraw, &ymin, &ymax))
+ 		return nullptr;
+@@ -1189,8 +1202,9 @@
+ 	}
+ 
+ 	mvPlotAxis* graph = static_cast<mvPlotAxis*>(aplot);
++	if (!plots::validate_limits(*graph, ymin, ymax, 0)) return nullptr;
+ 	graph->configData.setLimits = true;
+-	graph->configData.limits = ImVec2(ymin, ymax);
++	graph->configData.limits = ImPlotPoint(ymin, ymax);
+ 	return GetPyNone();
+ }
+ 
+@@ -1233,6 +1247,7 @@
+ {
+ 	PyObject* axisraw;
+ 
++	if (!GContext) return PyErr_Format(PyExc_RuntimeError, "No Dear PyGui context");
+ 	if (!Parse((GetParsers())["fit_axis_data"], args, kwargs, __FUNCTION__, &axisraw))
+ 		return nullptr;
+ 
+@@ -1257,9 +1272,29 @@
+ 
+ 	mvPlotAxis* graph = static_cast<mvPlotAxis*>(aplot);
+ 
+-	// fit axis data
+-	static_cast<mvPlot*>(graph->info.parentPtr)->configData._fitDirty = true;
+-	static_cast<mvPlot*>(graph->info.parentPtr)->configData._axisfitDirty[graph->configData.axis] = true;
++	auto* parent = graph->info.parentPtr;
++	if (!parent || parent->type != mvAppItemType::mvPlot)
++		return PyErr_Format(PyExc_ValueError, "Expected an axis attached to a plot");
++	// Legacy repeated Y1 axes acquire their final slot on first render. Resolve
++	// it here too, before indexing the fixed-size per-plot fit request array.
++	ImAxis slot = graph->configData.axis;
++	if (slot == ImAxis_Y1)
++	{
++		for (const auto& sibling : parent->childslots[1])
++		{
++			if (sibling.get() == graph) break;
++			if (sibling->type == mvAppItemType::mvPlotAxis &&
++				static_cast<mvPlotAxis*>(sibling.get())->configData.axis == ImAxis_Y1)
++				++slot;
++		}
++	}
++	if (slot < 0 || slot >= ImAxis_COUNT)
++		return PyErr_Format(PyExc_ValueError, "No available slot for this axis");
++	auto& plot = static_cast<mvPlot*>(parent)->configData;
++	plots::events_limits(graph->uuid, "api");
++	graph->configData.requestedFit = true;
++	plot._fitDirty = true;
++	plot._axisfitDirty[slot] = true;
+ 
+ 	return GetPyNone();
+ }
+@@ -1293,7 +1328,7 @@
+ 
+ 	mvPlotAxis* graph = static_cast<mvPlotAxis*>(aplot);
+ 
+-	const ImVec2& lim = graph->configData.limits_actual;
++	const auto& lim = graph->configData.limits_actual;
+ 	return ToPyPair(lim.x, lim.y);
+ }
+ 
+@@ -2538,6 +2573,8 @@
+ 	auto window = GContext->viewport;
+ 	mvRenderFrame();
+ 	Py_END_ALLOW_THREADS;
++	plots::events_dispatch();
++	plots::scales_dispatch();
+ 
+ 	if (GContext->viewport->resized)
+ 	{
+@@ -2580,6 +2617,7 @@
+ 	}
+ 
+ 	Py_END_ALLOW_THREADS;
++	plots::stream_start();
+ 	return GetPyNone();
+ }
+ 
+@@ -2593,6 +2631,7 @@
+ 
+ 	else
+ 	{
++		plots::stream_stop();
+ 		// Make sure everyone knows we're shutting down, even if stop_dearpygui
+ 		// was not called.  This also releases any waiting split_frame calls.
+ 		StopRendering();
+@@ -2622,9 +2661,13 @@
+ 			// mutex while we're tinkering with all the global structures.
+ 			mvPySafeLockGuard lk(GContext->mutex);
+ 
++			plots::events_reset();
++			plots::scales_reset();
++			plots::reset();
+ 			mvToolManager::Reset();
+ 			ClearItemRegistry(*GContext->itemRegistry);
+ 
++			plots::stream_reset();
+ 			Lines::reset();
+ #ifdef _WIN32
+             if (GContext->graphics.ok) {
+@@ -3724,6 +3767,7 @@
+ 	PyDict_SetItemString(pdict, "user_data", user_data? user_data : Py_None);
+ 
+ 	appitem->getSpecificConfiguration(pdict);
++	if (appitem->type == mvAppItemType::mvGroup) plots::alignment_config(*appitem, pdict);
+ 
+ 	return pdict;
+ }
+@@ -4034,10 +4078,13 @@
+ 
+ 	if (appitem)
+ 	{
++		if (!plots::validate(*appitem, kwargs) || !plots::stream_validate(appitem, kwargs)
++			|| !plots::scales_validate(*appitem, kwargs)) return nullptr;
+ 		if (appitem->type == mvAppItemType::mvLineSeries &&
+             !Lines::prepare(static_cast<mvLineSeries*>(appitem)->configData, nullptr, kwargs))
+             return nullptr;
+ 		appitem->handleKeywordArgs(kwargs, GetEntityCommand(appitem->type));
++		if (PyErr_Occurred()) return nullptr;
+ 	}
+ 	else
+ 	{
+@@ -4062,7 +4109,7 @@
+ 	mvUUID name = GetIDFromPyObject(nameraw);
+ 	mvAppItem* item = GetItem(*GContext->itemRegistry, name);
+ 	if (item)
+-		return item->getPyValue();
++		return plots::stream_value(item);
+ 
+ 	return GetPyNone();
+ }
+@@ -4084,7 +4131,11 @@
+ 	{
+ 		auto item = GetItem(*GContext->itemRegistry, aitems[i]);
+ 		if (item)
+-			PyList_SetItem(pyvalues, i, item->getPyValue());
++		{
++			auto value = plots::stream_value(item);
++			if (!value) { Py_DECREF(pyvalues); return nullptr; }
++			PyList_SetItem(pyvalues, i, value);
++		}
+ 		else
+ 		{
+ 			// TODO: decide whether we want to raise an exception or return None's.
+@@ -4120,6 +4171,7 @@
+ 		return nullptr;
+ 	}
+ 
++	if (!plots::stream_set(item)) return nullptr;
+ 	Py_XINCREF(value);
+ 	item->setPyValue(value);
+ 	Py_XDECREF(value);
+@@ -4276,4 +4328,81 @@
+ #else
+ 	return ToPyInt(2L);
+ #endif
+-}
+\ No newline at end of file
++}
++static PyObject* get_plot_api_version(PyObject*,PyObject*,PyObject*) {
++    // Reserved for the first complete, accepted F01-F14 build.
++    return PyLong_FromLong(0);
++}
++
++static PyObject* plot_generate_bindings(PyObject*,PyObject* directory) {
++    auto dir=PyUnicode_AsUTF8(directory);
++    if (!dir) return nullptr;
++    GenerateStubFile(dir);
++    GenerateDearPyGuiFile(dir);
++    GenerateTypeInfoModule(dir);
++    return GetPyNone();
++}
++
++static PyObject* plot_dispatch(PyObject*,PyObject* args) {
++    if (PyTuple_GET_SIZE(args)<2) return PyErr_Format(PyExc_TypeError,"Missing plot command");
++    auto module=PyUnicode_AsUTF8(PyTuple_GET_ITEM(args,0));
++    if (!module) return nullptr;
++    auto op=PyUnicode_AsUTF8(PyTuple_GET_ITEM(args,1));
++    if (!op) return nullptr;
++    mvPyObject params(PyTuple_GetSlice(args,2,PyTuple_GET_SIZE(args)));
++    if (!params.isOk()) return nullptr;
++    try {
++        if (!strcmp(module,"stream")) return plots::stream(op,params);
++        if (!strcmp(module,"frame")) return plots::frame_command(op,params);
++        if (!strcmp(module,"events")) return plots::events(op,params);
++        if (!strcmp(module,"scales")) return plots::scales(op,params);
++        return PyErr_Format(PyExc_ValueError,"Unknown plot module");
++    } catch (const std::bad_alloc&) {
++        return PyErr_NoMemory();
++    } catch (const std::exception& e) {
++        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError,e.what());
++        return nullptr;
++    } catch (...) {
++        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError,"Plot operation failed");
++        return nullptr;
++    }
++}
++
++// Keep Python objects intact until the operation validates and commits them.
++// In particular, do not acquire the registry mutex around a whole stream append.
++using PlotCommand = PyObject* (*)(const char*, PyObject*);
++static PyObject* plot_call(const char* name, PlotCommand command, const char* op, PyObject* args, PyObject* kw) {
++    try {
++        const auto& parser=GetParsers().at(name);
++        const size_t count=parser.required_elements.size();
++        const size_t n=PyTuple_GET_SIZE(args);
++        if (n>count) return PyErr_Format(PyExc_TypeError,"%s accepts at most %zu positional arguments",name,count);
++        const size_t total=count+parser.keyword_elements.size();
++        mvPyObject packed(PyTuple_New(total));
++        if (!packed.isOk()) return nullptr;
++        size_t used=0;
++        for (size_t i=0;i<total;i++) {
++            const auto& arg=i<count ? parser.required_elements[i] : parser.keyword_elements[i-count];
++            PyObject* obj=i<n ? PyTuple_GET_ITEM(args,i) : (kw ? PyDict_GetItemString(kw,arg.name) : nullptr);
++            if (obj) {
++                if (i>=n) used++;
++                Py_INCREF(obj);
++            } else if (i<count) return PyErr_Format(PyExc_TypeError,"%s needs %s",name,arg.name);
++            else if (!strcmp(arg.default_value,"True")) obj=Py_NewRef(Py_True);
++            else if (!strcmp(arg.default_value,"None")) obj=Py_NewRef(Py_None);
++            else obj=PyLong_FromLong(std::strtol(arg.default_value,nullptr,10));
++            if (!obj) return nullptr;
++            PyTuple_SET_ITEM((PyObject*)packed,i,obj);
++        }
++        if (kw && used!=size_t(PyDict_Size(kw))) return PyErr_Format(PyExc_TypeError,"Unexpected or repeated argument to %s",name);
++        return command(op,packed);
++    } catch (const std::bad_alloc&) { return PyErr_NoMemory(); }
++    catch (...) {
++        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError,"Plot operation failed");
++        return nullptr;
++    }
++}
++#define PLOT_COMMAND(name,handler,op,...) static PyObject* name(PyObject*, PyObject* args, PyObject* kw) { \
++    return plot_call(#name,plots::handler,op,args,kw); }
++#include "plots/commands.inc"
++#undef PLOT_COMMAND
+--- a/src/dearpygui_parsers.h
++++ b/src/dearpygui_parsers.h
+@@ -12,6 +12,28 @@
+ static void
+ InsertParser_Block0(std::map<std::string, mvPythonParser>& parsers)
+ {
++    {
++        mvPythonParserSetup setup;
++        setup.about="Returns the fully supported plot API level, including before context creation.";
++        setup.returnType=mvPyDataType::Integer;
++        setup.category={"Plotting"};
++        std::vector<mvPythonDataElement> args;
++        parsers.emplace("get_plot_api_version",FinalizeParser(setup,args));
++    }
++    {
++        // Simple plot commands share one registry between native dispatch and both generators.
++        #define ARG(t,name) {mvPyDataType::t,#name}
++        #define OPT(t,name,value) {mvPyDataType::t,#name,mvArgType::KEYWORD_ARG,value}
++        #define PLOT_COMMAND(name,handler,op,ret,help,...) { \
++            mvPythonParserSetup definition; definition.internal=true; \
++            definition.returnType=mvPyDataType::ret; definition.about=help; \
++            definition.category={"Plotting"}; \
++            parsers.emplace(#name,FinalizeParser(definition,std::vector<mvPythonDataElement>{__VA_ARGS__})); }
++        #include "plots/commands.inc"
++        #undef PLOT_COMMAND
++        #undef ARG
++        #undef OPT
++    }
+ 	//-----------------------------------------------------------------------------
+ 	// callback registry
+ 	//-----------------------------------------------------------------------------
+@@ -267,8 +289,8 @@
+ 		std::vector<mvPythonDataElement> args;
+ 		args.reserve(3);
+ 		args.push_back({ mvPyDataType::UUID, "axis" });
+-		args.push_back({ mvPyDataType::Float, "vmin" });
+-		args.push_back({ mvPyDataType::Float, "vmax" });
++		args.push_back({ mvPyDataType::Double, "vmin" });
++		args.push_back({ mvPyDataType::Double, "vmax" });
+ 
+ 		mvPythonParserSetup setup;
+ 		setup.about = "Sets an axis' limits constraints so that users can't pan beyond a min or max value";
+@@ -293,8 +315,8 @@
+ 		std::vector<mvPythonDataElement> args;
+ 		args.reserve(3);
+ 		args.push_back({ mvPyDataType::UUID, "axis" });
+-		args.push_back({ mvPyDataType::Float, "vmin" });
+-		args.push_back({ mvPyDataType::Float, "vmax" });
++		args.push_back({ mvPyDataType::Double, "vmin" });
++		args.push_back({ mvPyDataType::Double, "vmax" });
+ 
+ 		mvPythonParserSetup setup;
+ 		setup.about = "Sets an axis' zoom constraints so that users can't zoom beyond a min or max value";
+@@ -319,8 +341,8 @@
+ 		std::vector<mvPythonDataElement> args;
+ 		args.reserve(3);
+ 		args.push_back({ mvPyDataType::UUID, "axis" });
+-		args.push_back({ mvPyDataType::Float, "ymin" });
+-		args.push_back({ mvPyDataType::Float, "ymax" });
++		args.push_back({ mvPyDataType::Double, "ymin" });
++		args.push_back({ mvPyDataType::Double, "ymax" });
+ 
+ 		mvPythonParserSetup setup;
+ 		setup.about = "Sets limits on the axis for pan and zoom.";
+--- a/src/mvAppItem.cpp
++++ b/src/mvAppItem.cpp
+@@ -1,7 +1,10 @@
+ #include "mvPyUtils.h"
+ #pragma hdrstop
++#include "plots/frame.h"
++
+ 
+ #include "mvAppItem.h"
++#include "plots/stream.h"
+ 
+ #include "mvCore.h"
+ #include "mvContext.h"
+@@ -31,6 +34,8 @@
+ 
+ mvAppItem::~mvAppItem()
+ {
++    plots::deleted(this);
++    plots::stream_deleted(this);
+     for (auto& childset : childslots)
+     {
+         childset.clear();
+@@ -1013,6 +1018,7 @@
+     case mvAppItemType::mvTableCell:
+     case mvAppItemType::mvTableRow:
+     case mvAppItemType::mvSyncedTables:
++    case mvAppItemType::mvDummySeries:
+     case mvAppItemType::mv2dHistogramSeries:
+     case mvAppItemType::mvAreaSeries:
+     case mvAppItemType::mvBarSeries:
+@@ -1096,6 +1102,7 @@
+     case mvAppItemType::mvDragLine:
+     case mvAppItemType::mvDragPoint:
+     case mvAppItemType::mvDragRect:
++    case mvAppItemType::mvPlotEventHandler:
+     case mvAppItemType::mvPlotLegend:
+     case mvAppItemType::mvTableColumn: return 0;
+ 
+@@ -1444,6 +1451,13 @@
+         MV_ADD_PARENT(mvAppItemType::mvSubPlots)
+         MV_END_PARENTS
+ 
++    case mvAppItemType::mvDummySeries:
++        MV_START_PARENTS
++        MV_ADD_PARENT(mvAppItemType::mvPlot),
++        MV_ADD_PARENT(mvAppItemType::mvPlotAxis)
++        MV_END_PARENTS
++
++    case mvAppItemType::mvPlotEventHandler:
+     case mvAppItemType::mvPlotAxis:
+     case mvAppItemType::mvDragLine:
+     case mvAppItemType::mvDragRect:
+@@ -1551,6 +1565,24 @@
+         MV_ADD_PARENT(mvAppItemType::mvSlider3D),
+         MV_ADD_PARENT(mvAppItemType::mvTimePicker),
+         MV_ADD_PARENT(mvAppItemType::mvProgressBar),
++        MV_ADD_PARENT(mvAppItemType::mvPlotAxis),
++        MV_ADD_PARENT(mvAppItemType::mvDummySeries),
++        MV_ADD_PARENT(mvAppItemType::mvLineSeries),
++        MV_ADD_PARENT(mvAppItemType::mvScatterSeries),
++        MV_ADD_PARENT(mvAppItemType::mvStairSeries),
++        MV_ADD_PARENT(mvAppItemType::mvShadeSeries),
++        MV_ADD_PARENT(mvAppItemType::mvBarSeries),
++        MV_ADD_PARENT(mvAppItemType::mvDigitalSeries),
++        MV_ADD_PARENT(mvAppItemType::mvStemSeries),
++        MV_ADD_PARENT(mvAppItemType::mvInfLineSeries),
++        MV_ADD_PARENT(mvAppItemType::mvHistogramSeries),
++        MV_ADD_PARENT(mvAppItemType::mv2dHistogramSeries),
++        MV_ADD_PARENT(mvAppItemType::mvImageSeries),
++        MV_ADD_PARENT(mvAppItemType::mvHeatSeries),
++        MV_ADD_PARENT(mvAppItemType::mvAreaSeries),
++        MV_ADD_PARENT(mvAppItemType::mvErrorSeries),
++        MV_ADD_PARENT(mvAppItemType::mvCandleSeries),
++        MV_ADD_PARENT(mvAppItemType::mvCustomSeries),
+         MV_ADD_PARENT(mvAppItemType::mvNode),
+         MV_ADD_PARENT(mvAppItemType::mvPlot)
+         MV_END_PARENTS
+@@ -1645,6 +1677,8 @@
+ 
+     case mvAppItemType::mvPlot:
+         MV_START_CHILDREN
++        MV_ADD_CHILD(mvAppItemType::mvDummySeries),
++        MV_ADD_CHILD(mvAppItemType::mvPlotEventHandler),
+         MV_ADD_CHILD(mvAppItemType::mvPlotLegend),
+         MV_ADD_CHILD(mvAppItemType::mvPlotAxis),
+         MV_ADD_CHILD(mvAppItemType::mvDragPoint),
+@@ -2822,10 +2856,14 @@
+         args.push_back({ mvPyDataType::Integer, "vertical_mod", mvArgType::KEYWORD_ARG, "internal_dpg.mvKey_ModShift", "expands active box selection/query vertically to plot edge when held" });
+         args.push_back({ mvPyDataType::Integer, "override_mod", mvArgType::KEYWORD_ARG, "internal_dpg.mvKey_ModCtrl", "when held, all input is ignored; used to enable axis/plots as DND sources" });
+         args.push_back({ mvPyDataType::Integer, "zoom_mod", mvArgType::KEYWORD_ARG, "internal_dpg.mvKey_None", "optional modifier that must be held for scroll wheel zooming" });
+-        args.push_back({ mvPyDataType::Integer, "zoom_rate", mvArgType::KEYWORD_ARG, "0.1", "zoom rate for scroll (e.g. 0.1f = 10% plot range every scroll click); make negative to invert" });
++        args.push_back({ mvPyDataType::Float, "zoom_rate", mvArgType::KEYWORD_ARG, "0.1", "zoom rate for scroll (e.g. 0.1f = 10% plot range every scroll click); make negative to invert" });
+         args.push_back({ mvPyDataType::Integer, "query_button", mvArgType::DEPRECATED_REMOVE_KEYWORD_ARG, "0", "This refers to the old way of querying of ImPlot, now replaced with `DragRect()`" });
+         args.push_back({ mvPyDataType::Integer, "query_mod", mvArgType::DEPRECATED_REMOVE_KEYWORD_ARG, "internal_dpg.mvKey_None", "This refers to the old way of querying of ImPlot, now replaced with `DragRect()`" });
+ 
++        args.push_back({ mvPyDataType::Object, "mouse_text_location", mvArgType::KEYWORD_ARG, "None", "Location constant or None for ImPlot default" });
++        args.push_back({ mvPyDataType::Bool, "mouse_text_no_aux_axes", mvArgType::KEYWORD_ARG, "False", "Show only the primary pair of axes" });
++        args.push_back({ mvPyDataType::Bool, "mouse_text_no_format", mvArgType::KEYWORD_ARG, "False", "Skip axis formatters for the cursor" });
++        args.push_back({ mvPyDataType::Bool, "mouse_text_always", mvArgType::KEYWORD_ARG, "False", "Display mouse text even outside the data area" });
+         setup.about = "Adds a plot which is used to hold series, and can be drawn to with draw commands. For all _mod parameters use mvKey_ModX enums, or mvKey_ModDisabled to disable the modifier.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         setup.createContextManager = true;
+@@ -4108,6 +4146,8 @@
+         args.push_back({ mvPyDataType::Bool, "shaded", mvArgType::KEYWORD_ARG, "False", "a filled region between the line and horizontal origin will be rendered; use add_shade_series for more advanced cases" });
+ 
+         args.push_back({ mvPyDataType::Object, "line_style", mvArgType::KEYWORD_ARG, "None", "Line style API 1 dictionary or None" });
++        args.push_back({ mvPyDataType::Bool, "no_legend", mvArgType::KEYWORD_ARG, "False", "Hide only the legend entry" });
++        args.push_back({ mvPyDataType::Bool, "no_fit", mvArgType::KEYWORD_ARG, "False", "Exclude this series from fitting both axes" });
+         setup.about = "Adds a line series to a plot.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         break;
+@@ -4126,6 +4166,8 @@
+         args.push_back({ mvPyDataType::DoubleList, "y" });
+         args.push_back({ mvPyDataType::Bool, "no_clip", mvArgType::KEYWORD_ARG, "False", "markers on the edge of a plot will not be clipped" });
+ 
++        args.push_back({ mvPyDataType::Bool, "no_legend", mvArgType::KEYWORD_ARG, "False", "Hide only the legend entry" });
++        args.push_back({ mvPyDataType::Bool, "no_fit", mvArgType::KEYWORD_ARG, "False", "Exclude this series from fitting both axes" });
+         setup.about = "Adds a scatter series to a plot.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         break;
+@@ -4145,6 +4187,7 @@
+         args.push_back({ mvPyDataType::DoubleList, "y" });
+         args.push_back({ mvPyDataType::Bool, "horizontal", mvArgType::KEYWORD_ARG, "False", "stems will be rendered horizontally on the current y-axis" });
+ 
++        args.push_back({ mvPyDataType::Double, "reference", mvArgType::KEYWORD_ARG, "0.0", "Finite baseline on Y, or X for horizontal stems" });
+         setup.about = "Adds a stem series to a plot.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         break;
+@@ -4164,6 +4207,8 @@
+         args.push_back({ mvPyDataType::Bool, "pre_step", mvArgType::KEYWORD_ARG, "False", "the y value is continued constantly to the left from every x position, i.e. the interval (x[i-1], x[i]] has the value y[i]" });
+         args.push_back({ mvPyDataType::Bool, "shaded", mvArgType::KEYWORD_ARG, "False", "a filled region between the line and horizontal origin will be rendered; use add_shade_series for more advanced cases" });
+ 
++        args.push_back({ mvPyDataType::Bool, "no_legend", mvArgType::KEYWORD_ARG, "False", "Hide only the legend entry" });
++        args.push_back({ mvPyDataType::Bool, "no_fit", mvArgType::KEYWORD_ARG, "False", "Exclude this series from fitting both axes" });
+         setup.about = "Adds a stair series to a plot.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         break;
+@@ -4183,6 +4228,8 @@
+         args.push_back({ mvPyDataType::Float, "weight", mvArgType::KEYWORD_ARG, "1.0" });
+         args.push_back({ mvPyDataType::Bool, "horizontal", mvArgType::KEYWORD_ARG, "False", "bars will be rendered horizontally on the current y-axis" });
+ 
++        args.push_back({ mvPyDataType::Bool, "no_legend", mvArgType::KEYWORD_ARG, "False", "Hide only the legend entry" });
++        args.push_back({ mvPyDataType::Bool, "no_fit", mvArgType::KEYWORD_ARG, "False", "Exclude this series from fitting both axes" });
+         setup.about = "Adds a bar series to a plot.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         break;
+@@ -4313,7 +4360,9 @@
+         args.push_back({ mvPyDataType::Bool, "normalize", mvArgType::KEYWORD_ARG, "False", "force normalization of pie chart values (i.e. always make a full circle if sum < 0)" });
+         args.push_back({ mvPyDataType::Bool, "ignore_hidden", mvArgType::KEYWORD_ARG, "False", "ignore hidden slices when drawing the pie chart (as if they were not there)" });
+ 
+-        setup.about = "Adds an pie series to a plot.";
++        args.push_back({ mvPyDataType::Bool, "exploding", mvArgType::KEYWORD_ARG, "False", "Offset the slice hovered in the legend" });
++        args.push_back({ mvPyDataType::Callable, "label_formatter", mvArgType::KEYWORD_ARG, "None", "Queued function taking the original sector value and returning text" });
++        setup.about = "Adds a pie series to a plot.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         break;
+     }
+@@ -4331,6 +4380,9 @@
+         args.push_back({ mvPyDataType::DoubleList, "y1" });
+         args.push_back({ mvPyDataType::DoubleList, "y2", mvArgType::KEYWORD_ARG, "[]" });
+ 
++        args.push_back({ mvPyDataType::Bool, "no_legend", mvArgType::KEYWORD_ARG, "False", "Hide only the legend entry" });
++        args.push_back({ mvPyDataType::Bool, "no_fit", mvArgType::KEYWORD_ARG, "False", "Exclude this series from fitting both axes" });
++        args.push_back({ mvPyDataType::Object, "reference", mvArgType::KEYWORD_ARG, "None", "Constant second Y boundary, mutually exclusive with a nonempty y2" });
+         setup.about = "Adds a shade series to a plot.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         break;
+@@ -4369,6 +4421,8 @@
+         args.push_back({ mvPyDataType::DoubleList, "x" });
+         args.push_back({ mvPyDataType::DoubleList, "y" });
+ 
++        args.push_back({ mvPyDataType::Bool, "no_legend", mvArgType::KEYWORD_ARG, "False", "Hide only the legend entry" });
++        args.push_back({ mvPyDataType::Bool, "no_fit", mvArgType::KEYWORD_ARG, "False", "Exclude this series from fitting both axes" });
+         setup.about = "Adds a digital series to a plot. Digital plots do not respond to y drag or zoom, and are always referenced to the bottom of the plot.";
+         setup.category = { "Plotting", "Containers", "Widgets" };
+         break;
+@@ -4517,6 +4571,7 @@
+         args.push_back({ mvPyDataType::Float, "max_scale", mvArgType::KEYWORD_ARG, "1.0", "Sets the max number of the color scale. Typically is the same as the max scale from the heat series." });
+         args.push_back({mvPyDataType:: String, "format", mvArgType::KEYWORD_ARG, "'%g'", "Formatting used for the labels."});
+         args.push_back({mvPyDataType:: Bool, "reverse_dir", mvArgType::KEYWORD_ARG, "False", "invert the colormap bar and axis scale (this only affects rendering; if you only want to reverse the scale mapping, make scale_min > scale_max)"});
++        args.push_back({ mvPyDataType::Bool, "no_label", mvArgType::KEYWORD_ARG, "False", "Hide the colormap title while retaining tick labels" });
+         args.push_back({mvPyDataType:: Bool, "mirror", mvArgType::KEYWORD_ARG, "False", "render the colormap label and tick labels on the opposite side"});
+ 
+         setup.about = "Adds a legend that pairs values with colors. This is typically used with a heat series. ";
+@@ -4730,6 +4785,21 @@
+         setup.category = { "File Dialog" };
+         break;
+     }
++    case mvAppItemType::mvDummySeries:
++    {
++        AddCommonArgs(args, (CommonParserArgs)(MV_PARSER_ARG_ID | MV_PARSER_ARG_PARENT | MV_PARSER_ARG_SHOW));
++        setup.about = "Adds an independent legend entry without contributing to axis limits.";
++        setup.category = { "Plotting", "Widgets" };
++        break;
++    }
++    case mvAppItemType::mvPlotEventHandler:
++    {
++        AddCommonArgs(args, (CommonParserArgs)(MV_PARSER_ARG_ID | MV_PARSER_ARG_PARENT | MV_PARSER_ARG_CALLBACK));
++        args.push_back({ mvPyDataType::Object, "events", mvArgType::KEYWORD_ARG, "()", "Names of subscribed events" });
++        setup.about = "Subscribes to events from completed plot frames.";
++        setup.category = { "Plotting", "Events" };
++        break;
++    }
+     case mvAppItemType::mvPlotLegend:                  
+     {
+         AddCommonArgs(args, (CommonParserArgs)(
+@@ -4749,6 +4819,7 @@
+         args.push_back({ mvPyDataType::Bool, "no_menus", mvArgType::KEYWORD_ARG, "False", "the user will not be able to open context menus with right-click" });
+         args.push_back({ mvPyDataType::Bool, "no_buttons", mvArgType::KEYWORD_ARG, "False", "legend icons will not function as hide/show buttons" });
+ 
++        args.push_back({ mvPyDataType::Bool, "reverse", mvArgType::KEYWORD_ARG, "False", "Reverse legend entries after sorting" });
+         setup.about = "Adds a plot legend to a plot.";
+         setup.category = { "Plotting", "Widgets" };
+         break;
+@@ -5115,6 +5186,7 @@
+         args.push_back({ mvPyDataType::Object, "drop_data", mvArgType::KEYWORD_ARG, "None", "Drop data" });
+         args.push_back({ mvPyDataType::String, "payload_type", mvArgType::KEYWORD_ARG, "'$$DPG_PAYLOAD'" });
+ 
++        args.push_back({ mvPyDataType::Object, "plot_source", mvArgType::KEYWORD_ARG, "None", "Optional plot, axis or legend_item source" });
+         setup.about = "User data payload for drag and drop operations.";
+         setup.category = { "Containers", "Widgets" };
+         setup.createContextManager = true;
+@@ -5623,7 +5695,7 @@
+         case mvAppItemType::mvPlot:
+         {
+             mvPlot* actualItem = (mvPlot*)item;
+-            if (child->type == mvAppItemType::mvPlotLegend)
++            if (child->type == mvAppItemType::mvPlotLegend && child->config.show)
+                 actualItem->configData._flags &= ~ImPlotFlags_NoLegend;
+             return;
+         }
+--- a/src/mvAppItem.h
++++ b/src/mvAppItem.h
+@@ -373,6 +373,8 @@
+     case mvAppItemType::mvBarSeries:                   return "add_bar_series";
+     case mvAppItemType::mvBarGroupSeries:              return "add_bar_group_series";
+     case mvAppItemType::mvErrorSeries:                 return "add_error_series";
++    case mvAppItemType::mvDummySeries:                 return "add_dummy_series";
++    case mvAppItemType::mvPlotEventHandler:            return "add_plot_event_handler";
+     case mvAppItemType::mvCustomSeries:                return "add_custom_series";
+     case mvAppItemType::mvInfLineSeries:               return "add_inf_line_series";
+     case mvAppItemType::mvHeatSeries:                  return "add_heat_series";
+--- a/src/mvAppItemTypes.inc
++++ b/src/mvAppItemTypes.inc
+@@ -168,4 +168,6 @@
+     X( mvDragDoubleMulti ) \
+     X( mvSliderDouble ) \
+     X( mvSliderDoubleMulti ) \
+-    X( mvCustomSeries )
++    X( mvCustomSeries ) \
++    X( mvDummySeries ) \
++    X( mvPlotEventHandler )
+--- a/src/mvColors.cpp
++++ b/src/mvColors.cpp
+@@ -699,7 +699,11 @@
+ 			break;
+ 		}
+ 	}
+-	outConfig.colorMap = ImPlot::AddColormap(item.info.internalLabel.c_str(), outConfig.colors.data(), (int)outConfig.colors.size(), outConfig.qualitative);
++	// Colormaps outlive their DPG items. A recreated UUID needs a fresh ImGui ID too.
++	std::string name = item.info.internalLabel;
++	for (unsigned suffix = 1; ImPlot::GetColormapIndex(name.c_str()) != -1; ++suffix)
++		name = item.info.internalLabel + "." + std::to_string(suffix);
++	outConfig.colorMap = ImPlot::AddColormap(name.c_str(), outConfig.colors.data(), (int)outConfig.colors.size(), outConfig.qualitative);
+ }
+ 
+ PyObject*
+@@ -1111,15 +1115,16 @@
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "format")) outConfig.format = ToString(item);
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "colormap"))
+ 	{
+-		outConfig.colorMap = (ImPlotColormap)GetIDFromPyObject(item);
+-		if (outConfig.colorMap > 10)
+-		{
+-			auto asource = GetItem(*GContext->itemRegistry, outConfig.colorMap);
++		const mvUUID source = GetIDFromPyObject(item);
++		if (source <= ImPlotColormap_Greys)
++			outConfig.colorMap = (ImPlotColormap)source;
++		else
++		{
++			auto asource = GetItem(*GContext->itemRegistry, source);
+ 			if (asource == nullptr)
+ 			{
+ 				mvThrowPythonError(mvErrorCode::mvItemNotFound, "set_colormap",
+-					"Source Item not found: " + std::to_string(outConfig.colorMap), nullptr);
+-				outConfig.colorMap = 0;
++					"Source Item not found: " + std::to_string(source), nullptr);
+ 			}
+ 
+ 			else if (asource->type == mvAppItemType::mvColorMap)
+@@ -1139,6 +1144,7 @@
+ 
+ 	flagop("reverse_dir", ImPlotColormapScaleFlags_Invert, outConfig.flags);
+ 	flagop("mirror", ImPlotColormapScaleFlags_Opposite, outConfig.flags);
++	flagop("no_label", ImPlotColormapScaleFlags_NoLabel, outConfig.flags);
+ }
+ 
+ void
+@@ -1275,4 +1281,5 @@
+ 
+ 	checkbitset("reverse_dir", ImPlotColormapScaleFlags_Invert, inConfig.flags);
+ 	checkbitset("mirror", ImPlotColormapScaleFlags_Opposite, inConfig.flags);
++	checkbitset("no_label", ImPlotColormapScaleFlags_NoLabel, inConfig.flags);
+ }
+\ No newline at end of file
+--- a/src/mvContainers.cpp
++++ b/src/mvContainers.cpp
+@@ -1,5 +1,7 @@
+ #include "mvPyUtils.h"
+ #pragma hdrstop
++#include "plots/frame.h"
++
+ 
+ #include "mvContainers.h"
+ 
+@@ -9,6 +11,8 @@
+ #include "mvContainers.h"
+ #include "mvItemHandlers.h"
+ #include "mvTextureItems.h"
++#include "plots/events.h"
++#include "mvPlotting.h"
+ 
+ #include <misc/cpp/imgui_stdlib.h>
+ // For ImGuiWindow
+@@ -107,6 +111,8 @@
+     if (outDict == nullptr)
+         return;
+ 
++    PyDict_SetItemString(outDict, "plot_source", mvPyObject(inConfig.plotSource.empty()
++        ? GetPyNone() : PyUnicode_FromString(inConfig.plotSource.c_str())));
+ 	PyObject* dragData = *(inConfig.dragData);
+ 	PyDict_SetItemString(outDict, "drag_data", dragData? dragData : Py_None);
+ 
+@@ -324,6 +330,8 @@
+     if (inDict == nullptr)
+         return;
+ 
++    if (PyObject* item = PyDict_GetItemString(inDict, "plot_source"))
++        outConfig.plotSource = item == Py_None ? "" : ToString(item);
+     if (PyObject* item = PyDict_GetItemString(inDict, "payload_type")) outConfig.payloadType = ToString(item);
+ 
+     if (PyObject* item = PyDict_GetItemString(inDict, "drag_data"))
+@@ -1087,6 +1095,7 @@
+ 
+         ImGui::BeginGroup();
+ 
++        if (!plots::draw_aligned(item, drawlist))
+         for (auto& child : item.childslots[1])
+         {
+             if (item.config.width != 0)
+@@ -1147,7 +1156,9 @@
+ void
+ DearPyGui::draw_drag_payload(ImDrawList* drawlist, mvAppItem& item, mvDragPayloadConfig& config)
+ {
+-    if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID))
++    const bool native = !config.plotSource.empty();
++    if (native ? plots::events_begin_source(item, config.plotSource)
++               : ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID))
+     {
+         // ImGui uses memcpy to store the drag data, and the only thing we can
+         // store this way more ore less safely is the numeric UUID. Worst case if
+@@ -1182,7 +1193,10 @@
+                 child->draw(drawlist, ImGui::GetCursorPosX(), ImGui::GetCursorPosY());
+         }
+ 
+-        ImGui::EndDragDropSource();
++        if (native)
++            ImPlot::EndDragDropSource();
++        else
++            ImGui::EndDragDropSource();
+     }
+ }
+ 
+@@ -1733,6 +1747,8 @@
+         if (payloadItem && payloadItem->type == mvAppItemType::mvDragPayload)
+         {
+             auto payloadActual = static_cast<const mvDragPayload*>(payloadItem);
++            if (plots::events_drop(*item, *payloadItem))
++                return;
+             // Note: we're passing None in user_data for backward compatibility
+             // (mvAddCallback will derive None from the mvPyObject that stores nullptr).
+             // One day this may change, but we need to decide which of the user_data's
+--- a/src/mvContainers.h
++++ b/src/mvContainers.h
+@@ -119,6 +119,7 @@
+ 
+ struct mvDragPayloadConfig
+ {
++    std::string plotSource;
+     std::string payloadType = "$$DPG_PAYLOAD";
+     std::shared_ptr<mvPyObject> dragData = std::make_shared<mvPyObject>(nullptr);
+     std::shared_ptr<mvPyObject> dropData = std::make_shared<mvPyObject>(nullptr);
+--- a/src/mvContext.cpp
++++ b/src/mvContext.cpp
+@@ -1,5 +1,9 @@
+ #include "mvPyUtils.h"
+ #pragma hdrstop
++#include "plots/frame.h"
++#include "plots/events.h"
++#include "plots/scales.h"
++
+ 
+ #include "mvContext.h"
+ 
+@@ -202,6 +206,9 @@
+ 
+     mvRunTasks();
+     RenderItemRegistry(*GContext->itemRegistry);
++    plots::events_publish(GContext->frame);
++    plots::scales_publish(GContext->frame);
++    plots::publish(GContext->frame);
+     mvRunTasks();
+ 
+     // release split_frame if it's waiting for the frame end
+--- a/src/mvPlotting.cpp
++++ b/src/mvPlotting.cpp
+@@ -1,7 +1,10 @@
+ #include "mvPyUtils.h"
+ #pragma hdrstop
++#include "plots/frame.h"
++
+ 
+ #include "mvPlotting.h"
++#include "plots/stream.h"
+ 
+ #include "mvCore.h"
+ #include "mvContext.h"
+@@ -9,6 +12,7 @@
+ #include "mvFontItems.h"
+ #include "mvThemes.h"
+ #include "mvContainers.h"
++#include "plots/events.h"
+ #include "mvTextureItems.h"
+ #include "mvItemHandlers.h"
+ 
+@@ -136,7 +140,7 @@
+ 
+ 	ImDrawList* draw_list = ImPlot::GetPlotDrawList();
+ 	// calc real value width
+-	float half_width = count > 1 ? ((float)xs[1] - (float)xs[0]) * width_percent : width_percent;
++	float half_width = count > 1 ? (float)(xs[1] - xs[0]) * width_percent : width_percent;
+ 
+ 	// custom tool
+ 	if (ImPlot::IsPlotHovered() && tooltip) {
+@@ -426,14 +430,14 @@
+ 	if (ImPlot::BeginPlot(item.info.internalLabel.c_str(), ImVec2((float)item.config.width, (float)item.config.height), config._flags))
+ 	{	
+ 
++		// Setup has to precede every call that may implicitly lock the plot.
++		ImPlot::SetupMouseText(config.mouseTextLocation < 0 ? ImPlotLocation_SouthEast : config.mouseTextLocation, config.mouseTextFlags);
++		plots::events_setup_legend(item);
++
+ 		// gives axes change to make changes to ticks, limits, etc.
+ 		ImAxis next_y_axis = ImAxis_Y1;
+ 		for (auto& child : item.childslots[1])
+ 		{
+-			// skip item if it's not shown
+-			if (!child->config.show)
+-				continue;
+-
+ 			if (child->type == mvAppItemType::mvPlotAxis)
+ 			{
+ 				mvPlotAxis* axis = static_cast<mvPlotAxis*>(child.get());
+@@ -452,62 +456,32 @@
+ 					++next_y_axis;
+ 				}
+ 
++				if (!axis->config.show || id_axis < 0 || id_axis >= ImAxis_COUNT) continue;
+ 				ImPlot::SetupAxis(id_axis, axis->config.specifiedLabel.c_str(), flags);
+ 				if (axis->configData.setLimits)
+ 					ImPlot::SetupAxisLimits(id_axis, axis->configData.limits.x, axis->configData.limits.y, ImGuiCond_Always);
+ 
+-				if (!axis->configData.formatter.empty())
+-					ImPlot::SetupAxisFormat(id_axis, axis->configData.formatter.c_str());
+-
+-				ImPlot::SetupAxisScale(id_axis, axis->configData.scale);
++				plots::setup_scale(id_axis, *axis);
++				plots::setup_link(*axis);
+ 
+ 				if (axis->configData.setLimitsRange)
+ 					ImPlot::SetupAxisLimitsConstraints(id_axis, axis->configData.constraints_range.x, axis->configData.constraints_range.y);
+ 				if (axis->configData.setZoomRange)
+ 					ImPlot::SetupAxisZoomConstraints(id_axis, axis->configData.zoom_range.x, axis->configData.zoom_range.y);
+ 
+-				if (!axis->configData.labels.empty())
+-				{
+-					// TODO: Checks (from original dpg)
+-					ImPlot::SetupAxisTicks(id_axis, axis->configData.labelLocations.data(), (int)axis->configData.labels.size(), axis->configData.clabels.data());
+-				}
++				if (!axis->configData.labelLocations.empty())
++					ImPlot::SetupAxisTicks(id_axis, axis->configData.labelLocations.data(),
++						(int)axis->configData.labelLocations.size(),
++						axis->configData.clabels.empty() ? nullptr : axis->configData.clabels.data(),
++						axis->configData.keepDefaultTicks);
+ 			}
+-			else
++			else if (child->config.show)
+ 				child->customAction();
+ 		}
+ 		auto context = ImPlot::GetCurrentContext();
+ 
+ 		ImGuiIO& IO = ImGui::GetIO();
+-		// Note: we can't use `config.querying` here because in the frame when
+-		// the query modifier gets pressed, `querying` is still false but we already
+-		// need to disable `OverrideMod`.
+-		if (ImHasFlag(IO.KeyMods, config.query_toggle_mod) &&
+-			(ImGui::IsMouseDown(config.select) || ImGui::IsMouseReleased(config.select)))
+-		{
+-			// Preventing ImPlot from getting stuck on selection if override modifier
+-			// is pressed (e.g. when the override mod is the same as query toggle mod).
+-			ImPlot::GetInputMap().OverrideMod = ImGuiMod_None;
+-		}
+-		else
+-			ImPlot::GetInputMap().OverrideMod = config.override_mod;
+-
+-		bool query_dirty = false;
+-		if (config.query_enabled && config.querying && ImGui::IsMouseReleased(config.select))
+-		{
+-			if (config.max_query_rects != 0 && config.rects.size() >= config.max_query_rects)
+-				config.rects.pop_back();
+-			config.rects.push_back(config.query_rect);
+-			config.querying = false;
+-			// Prevent ImPlot from handling mouse release on its own. This will block
+-			// input handling in the current frame (later we'll reset OverrideMod).
+-			ImPlot::GetInputMap().OverrideMod = IO.KeyMods;
+-			// Note: this will lock the setup and might therefore skip changes
+-			// to the legend, drag points, and lines in this frame.  Nothing we
+-			// can do about that, really.
+-			ImPlot::CancelPlotSelection();
+-			// We've updated the list, let's report this
+-			query_dirty = true;
+-		}
++		bool query_dirty = plots::events_begin_plot(item, config);
+ 
+ 		// legend, drag point and lines
+ 		for (auto& child : item.childslots[0]) // Using "ImPlot::GetPlotPos()" here trigger an assert
+@@ -536,12 +510,9 @@
+ 
+ 		ImPlot::PopPlotClipRect();
+ 
+-		if (config._useColorMap)
+-			ImPlot::PopColormap();
+-
+-		config.querying = ImHasFlag(IO.KeyMods, config.query_toggle_mod) && ImPlot::IsPlotSelected();
++		config.querying = config.query_enabled && ImHasFlag(IO.KeyMods, config.query_toggle_mod) && ImPlot::IsPlotSelected();
+ 		if (config.querying)
+-			config.query_rect = ImPlot::GetPlotSelection();
++			config.query_rect = ImPlot::GetPlotSelection(ImAxis_X1, ImAxis_Y1);
+ 
+ 		// While rendering query rects, we'll see which of them the user asks to
+ 		// delete (by double-clicking it).  We need to run through the entire list
+@@ -599,6 +570,8 @@
+ 			GContext->input.mousePlotPos.y = (float)ImPlot::GetPlotMousePos().y;
+ 		}
+ 
++		plots::events_finish_plot(item);
++
+ 		// todo: resolve clipping
+ 		if (item.config.dropCallback)
+ 		{
+@@ -639,9 +612,16 @@
+ 			}
+ 		}
+ 
++		auto* local_items = &context->CurrentPlot->Items;
++		const bool own_items = context->CurrentItems == local_items;
++		plots::capture(item);
+ 		ImPlot::EndPlot();
+-
+-	}
++		if (own_items)
++			plots::events_legend(item.uuid, *local_items);
++
++	}
++
++	if (config._useColorMap) ImPlot::PopColormap();
+ 
+ 	// set cursor position to cached position
+ 	if (item.info.dirtyPos)
+@@ -666,7 +646,8 @@
+ 
+ 	// drag drop
+ 	for (auto& child : item.childslots[3])
+-		child->draw(nullptr, ImGui::GetCursorPosX(), ImGui::GetCursorPosY());
++		if (static_cast<mvDragPayload&>(*child).configData.plotSource.empty())
++			child->draw(nullptr, ImGui::GetCursorPosX(), ImGui::GetCursorPosY());
+ }
+ 
+ void
+@@ -675,26 +656,27 @@
+ 	if (!item.config.show)
+ 		return;
+ 
+-	// todo: add check
++	if (config.axis < 0 || config.axis >= ImAxis_COUNT) return;
++	if (!ImPlot::GetCurrentContext()->CurrentPlot->Axes[config.axis].Enabled) return;
+ 	ImPlot::SetAxis(config.axis);
+ 
+ 	for (auto& item : item.childslots[1])
+-		item->draw(drawlist, ImPlot::GetPlotPos().x, ImPlot::GetPlotPos().y);
++		plots::draw_series(*item, drawlist);
+ 
+ 	// x axis
+ 	if (config.axis <= ImAxis_X3)
+ 	{
+ 		auto plotLimits = ImPlot::GetPlotLimits(config.axis, IMPLOT_AUTO);
+-		config.limits_actual.x = (float)plotLimits.X.Min;
+-		config.limits_actual.y = (float)plotLimits.X.Max;
++		config.limits_actual.x = plotLimits.X.Min;
++		config.limits_actual.y = plotLimits.X.Max;
+ 	}
+ 
+ 	// y axis
+ 	else
+ 	{
+ 		auto plotLimits = ImPlot::GetPlotLimits(IMPLOT_AUTO, config.axis);
+-		config.limits_actual.x = (float)plotLimits.Y.Min;
+-		config.limits_actual.y = (float)plotLimits.Y.Max;
++		config.limits_actual.x = plotLimits.Y.Min;
++		config.limits_actual.y = plotLimits.Y.Max;
+ 	}
+ 
+ 	config.flags = ImPlot::GetCurrentContext()->CurrentPlot->Axes[config.axis].Flags;
+@@ -721,17 +703,24 @@
+ void
+ DearPyGui::draw_subplots(ImDrawList* drawlist, mvAppItem& item, mvSubPlotsConfig& config)
+ {
++	if (!item.config.show)
++		return;
+ 	ScopedID id(item.uuid);
+ 
+ 	if (ImPlot::BeginSubplots(item.info.internalLabel.c_str(), config.rows, config.cols, ImVec2((float)item.config.width, (float)item.config.height),
+ 		config.flags, config.row_ratios.empty() ? nullptr : config.row_ratios.data(), config.col_ratios.empty() ? nullptr : config.col_ratios.data()))
+ 	{
+ 
++		plots::events_setup_legend(item);
++		plots::events_subplots(item, ImPlot::IsSubplotsHovered());
++		auto* shared_items = &ImPlot::GetCurrentContext()->CurrentSubplot->Items;
+ 		// plots
+ 		for (auto& item : item.childslots[1])
+ 			item->draw(drawlist, 0.0f, 0.0f);
+ 
+ 		ImPlot::EndSubplots();
++		if (config.flags & ImPlotSubplotFlags_ShareItems)
++			plots::events_legend(item.uuid, *shared_items);
+ 	}
+ }
+ 
+@@ -740,12 +729,6 @@
+ {
+ 	if (!item.config.show)
+ 		return;
+-
+-	if (config.dirty)
+-	{
+-		ImPlot::SetupLegend(config.legendLocation, config.flags);
+-		config.dirty = false;
+-	}
+ 
+ 	UpdateAppItemState(item.state);
+ 
+@@ -777,12 +760,14 @@
+ 
+ 	ScopedID id(item.uuid);
+ 
++	const auto flags = plots::events_tool_flags(config.flags);
++	const double initial = *config.value;
+ 	bool hovered = false;
+ 	bool held = false;
+ 
+ 	if (config.vertical)
+ 	{
+-		if (ImPlot::DragLineX((int)item.uuid, config.value.get(), config.color, config.thickness, config.flags, nullptr, &hovered, &held))
++		if (ImPlot::DragLineX((int)item.uuid, config.value.get(), config.color, config.thickness, flags, nullptr, &hovered, &held))
+ 		{
+ 			item.submitCallback();
+ 		}
+@@ -798,7 +783,7 @@
+ 	}
+ 	else
+ 	{
+-		if (ImPlot::DragLineY((int)item.uuid, config.value.get(), config.color, config.thickness, config.flags, nullptr, &hovered, &held))
++		if (ImPlot::DragLineY((int)item.uuid, config.value.get(), config.color, config.thickness, flags, nullptr, &hovered, &held))
+ 		{
+ 			item.submitCallback();
+ 		}
+@@ -812,6 +797,7 @@
+ 			ImPlot::Annotation(ImPlot::GetPlotLimits().Min().x, label_pos, color, ImVec2(0, 0), true, "%s = %s", item.config.specifiedLabel.c_str(), buff);
+ 		}
+ 	}
++	plots::events_tool(item, flags, hovered, held, initial != *config.value, {*config.value});
+ }
+ 
+ void
+@@ -848,25 +834,13 @@
+ 
+ 	ScopedID id(item.uuid);
+ 
+-	static double xmin = (*config.value.get())[0];
+-	static double ymin = (*config.value.get())[1];
+-	static double xmax = (*config.value.get())[2];
+-	static double ymax = (*config.value.get())[3];
+-	// I still don't get why we need to do this
+-	xmin = (*config.value.get())[0];
+-	ymin = (*config.value.get())[1];
+-	xmax = (*config.value.get())[2];
+-	ymax = (*config.value.get())[3];
+-
+-	// item.config.specifiedLabel.c_str(),
+-	if (ImPlot::DragRect((int)item.uuid, &xmin, &ymin, &xmax, &ymax, config.color, config.flags))
+-	{
+-		(*config.value.get())[0] = xmin;
+-		(*config.value.get())[1] = ymin;
+-		(*config.value.get())[2] = xmax;
+-		(*config.value.get())[3] = ymax;
++	const auto flags = plots::events_tool_flags(config.flags);
++	auto& v = *config.value;
++	auto previous = v;
++	bool hovered = false, held = false;
++	if (ImPlot::DragRect((int)item.uuid, &v[0], &v[1], &v[2], &v[3], config.color, flags, nullptr, &hovered, &held))
+ 		item.submitCallback();
+-	}
++	plots::events_tool(item, flags, hovered, held, previous != v, {v[0], v[1], v[2], v[3]});
+ }
+ 
+ void
+@@ -877,19 +851,19 @@
+ 
+ 	ScopedID id(item.uuid);
+ 
+-	static double dummyx = (*config.value.get())[0];
+-	static double dummyy = (*config.value.get())[1];
+-	dummyx = (*config.value.get())[0];
+-	dummyy = (*config.value.get())[1];
+-
++	const auto flags = plots::events_tool_flags(config.flags);
++	auto& v = *config.value;
++	auto previous = v;
++	double dummyx = v[0], dummyy = v[1];
+ 	bool hovered = false;
+ 	bool held = false;
+-	if (ImPlot::DragPoint((int)item.uuid, &dummyx, &dummyy, config.color, config.radius, config.flags, nullptr, &hovered, &held))
++	if (ImPlot::DragPoint((int)item.uuid, &dummyx, &dummyy, config.color, config.radius, flags, nullptr, &hovered, &held))
+ 	{
+ 		(*config.value.get())[0] = dummyx;
+ 		(*config.value.get())[1] = dummyy;
+ 		item.submitCallback();
+ 	}
++	plots::events_tool(item, flags, hovered, held, previous != v, {v[0], v[1]});
+ 	if (config.show_label && !item.config.specifiedLabel.empty() && (hovered || held)) {
+ 		ImPlotContext& gp = *GImPlot;
+ 		char x_buff[IMPLOT_LABEL_MAX_SIZE];
+@@ -925,13 +899,16 @@
+ 	//-----------------------------------------------------------------------------
+ 	{
+ 
+-		static const std::vector<double>* xptr;
+-		static const std::vector<double>* yptr;
+-
+-		xptr = &(*config.value.get())[0];
+-		yptr = &(*config.value.get())[1];
+-
+-		ImPlot::PlotBars(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.weight, config.flags);
++		if (!plots::stream_plot(item))
++		{
++			static const std::vector<double>* xptr;
++			static const std::vector<double>* yptr;
++
++			xptr = &(*config.value.get())[0];
++			yptr = &(*config.value.get())[1];
++
++			ImPlot::PlotBars(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.weight, config.flags);
++		}
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+@@ -1061,16 +1038,19 @@
+ 	//-----------------------------------------------------------------------------
+ 	{
+ 
+-		static const std::vector<double>* xptr;
+-		static const std::vector<double>* yptr;
+-
+-		xptr = &(*config.value.get())[0];
+-		yptr = &(*config.value.get())[1];
+-
+-		if (config.line.style)
+-			Lines::plot(item.info.internalLabel.c_str(), config);
+-		else
+-			ImPlot::PlotLine(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags);
++		if (!plots::stream_plot(item))
++		{
++			static const std::vector<double>* xptr;
++			static const std::vector<double>* yptr;
++
++			xptr = &(*config.value.get())[0];
++			yptr = &(*config.value.get())[1];
++
++			if (config.line.style)
++				Lines::plot(item.info.internalLabel.c_str(), config);
++			else
++				ImPlot::PlotLine(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags);
++		}
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+@@ -1129,13 +1109,16 @@
+ 	//-----------------------------------------------------------------------------
+ 	{
+ 
+-		static const std::vector<double>* xptr;
+-		static const std::vector<double>* yptr;
+-
+-		xptr = &(*config.value.get())[0];
+-		yptr = &(*config.value.get())[1];
+-
+-		ImPlot::PlotScatter(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags);
++		if (!plots::stream_plot(item))
++		{
++			static const std::vector<double>* xptr;
++			static const std::vector<double>* yptr;
++
++			xptr = &(*config.value.get())[0];
++			yptr = &(*config.value.get())[1];
++
++			ImPlot::PlotScatter(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags);
++		}
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+@@ -1194,13 +1177,16 @@
+ 	//-----------------------------------------------------------------------------
+ 	{
+ 
+-		static const std::vector<double>* xptr;
+-		static const std::vector<double>* yptr;
+-
+-		xptr = &(*config.value.get())[0];
+-		yptr = &(*config.value.get())[1];
+-
+-		ImPlot::PlotStairs(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags);
++		if (!plots::stream_plot(item))
++		{
++			static const std::vector<double>* xptr;
++			static const std::vector<double>* yptr;
++
++			xptr = &(*config.value.get())[0];
++			yptr = &(*config.value.get())[1];
++
++			ImPlot::PlotStairs(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags);
++		}
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+@@ -1244,7 +1230,7 @@
+ 	//-----------------------------------------------------------------------------
+ 	// pre draw
+ 	//-----------------------------------------------------------------------------
+-	if (!item.config.show)
++	if (!item.config.show || config.value->size() < 2 || (*config.value)[0].size() != (*config.value)[1].size())
+ 		return;
+ 
+ 	// push font if a font object is attached
+@@ -1265,7 +1251,7 @@
+ 		xptr = &(*config.value.get())[0];
+ 		yptr = &(*config.value.get())[1];
+ 
+-		ImPlot::PlotStems(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), 0.0, config.flags);
++		ImPlot::PlotStems(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.reference, config.flags);
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+@@ -1309,7 +1295,7 @@
+ 	//-----------------------------------------------------------------------------
+ 	// pre draw
+ 	//-----------------------------------------------------------------------------
+-	if (!item.config.show)
++	if (!item.config.show || config.value->size() < 2 || (*config.value)[0].size() != (*config.value)[1].size())
+ 		return;
+ 
+ 	// push font if a font object is attached
+@@ -1324,16 +1310,23 @@
+ 	//-----------------------------------------------------------------------------
+ 	{
+ 
+-		static const std::vector<double>* xptr;
+-		static const std::vector<double>* y1ptr;
+-		static const std::vector<double>* y2ptr;
+-
+-		xptr = &(*config.value.get())[0];
+-		y1ptr = &(*config.value.get())[1];
+-		y2ptr = &(*config.value.get())[2];
+-
+-		ImPlot::PlotShaded(item.info.internalLabel.c_str(), xptr->data(), y1ptr->data(),
+-			y2ptr->data(), (int)xptr->size(), config.flags);
++		if (!plots::stream_plot(item))
++		{
++			static const std::vector<double>* xptr;
++			static const std::vector<double>* y1ptr;
++			static const std::vector<double>* y2ptr;
++
++			xptr = &(*config.value.get())[0];
++			y1ptr = &(*config.value.get())[1];
++			y2ptr = config.value->size() > 2 ? &(*config.value.get())[2] : nullptr;
++
++			if (config.hasReference || !y2ptr || y2ptr->size() != xptr->size())
++				ImPlot::PlotShaded(item.info.internalLabel.c_str(), xptr->data(), y1ptr->data(),
++					(int)xptr->size(), config.reference, config.flags);
++			else
++				ImPlot::PlotShaded(item.info.internalLabel.c_str(), xptr->data(), y1ptr->data(),
++					y2ptr->data(), (int)xptr->size(), config.flags);
++		}
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), ImGuiMouseButton_Right))
+@@ -1440,7 +1433,7 @@
+ 	//-----------------------------------------------------------------------------
+ 	// pre draw
+ 	//-----------------------------------------------------------------------------
+-	if (!item.config.show)
++	if (!item.config.show || config.value->size() < 2)
+ 		return;
+ 
+ 	// push font if a font object is attached
+@@ -1461,8 +1454,12 @@
+ 		xptr = &(*config.value.get())[0];
+ 		yptr = &(*config.value.get())[1];
+ 
+-		ImPlot::PlotHistogram2D(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(),
+-			config.xbins, config.ybins, ImPlotRect(config.xmin, config.xmax, config.ymin, config.ymax), config.flags);
++		if (!xptr->empty() && xptr->size() == yptr->size() && config.xbins && config.ybins)
++		{
++			const double maximum = ImPlot::PlotHistogram2D(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(),
++				config.xbins, config.ybins, ImPlotRect(config.xmin, config.xmax, config.ymin, config.ymax), config.flags);
++			plots::record_histogram(item, maximum, config.flags);
++		}
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+@@ -1640,7 +1637,7 @@
+ 	//-----------------------------------------------------------------------------
+ 	// pre draw
+ 	//-----------------------------------------------------------------------------
+-	if (!item.config.show)
++	if (!item.config.show || config.value->empty())
+ 		return;
+ 
+ 	// push font if a font object is attached
+@@ -1665,8 +1662,12 @@
+ 			range = ImPlotRange(config.min, config.max);
+ 		}
+ 
+-		ImPlot::PlotHistogram(item.info.internalLabel.c_str(), xptr->data(), (int)xptr->size(), config.bins,
+-			(double)config.barScale, range, config.flags);
++		if (!xptr->empty() && config.bins)
++		{
++			const double maximum = ImPlot::PlotHistogram(item.info.internalLabel.c_str(), xptr->data(), (int)xptr->size(), config.bins,
++				(double)config.barScale, range, config.flags);
++			plots::record_histogram(item, maximum, config.flags);
++		}
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+@@ -1726,14 +1727,17 @@
+ 	//-----------------------------------------------------------------------------
+ 	{
+ 
+-		static const std::vector<double>* xptr;
+-		static const std::vector<double>* yptr;
+-
+-		xptr = &(*config.value.get())[0];
+-		yptr = &(*config.value.get())[1];
+-
+-		ImPlot::PlotDigital(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags, 0);
+-		
++		if (!plots::stream_plot(item))
++		{
++			static const std::vector<double>* xptr;
++			static const std::vector<double>* yptr;
++
++			xptr = &(*config.value.get())[0];
++			yptr = &(*config.value.get())[1];
++
++			ImPlot::PlotDigital(item.info.internalLabel.c_str(), xptr->data(), yptr->data(), (int)xptr->size(), config.flags, 0);
++		}
++
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+ 		{
+@@ -1778,7 +1782,7 @@
+ 	//-----------------------------------------------------------------------------
+ 	// pre draw
+ 	//-----------------------------------------------------------------------------
+-	if (!item.config.show)
++	if (!item.config.show || config.value->empty())
+ 		return;
+ 
+ 	// push font if a font object is attached
+@@ -1797,8 +1801,8 @@
+ 
+ 		xptr = &(*config.value.get())[0];
+ 
+-		ImPlot::PlotPieChart(config.clabels.data(), xptr->data(), (int)config.labels.size(),
+-			config.x, config.y, config.radius, config.format.c_str(), config.angle, config.flags);
++		if (!xptr->empty() && xptr->size() == config.labels.size())
++			plots::draw_pie(item, config);
+ 
+ 		// Begin a popup for a legend entry.
+ 		if (ImPlot::BeginLegendPopup(item.info.internalLabel.c_str(), 1))
+@@ -2627,12 +2631,18 @@
+ 	if (inDict == nullptr)
+ 		return;
+ 
++	if (auto* location = PyDict_GetItemString(inDict, "mouse_text_location"))
++		outConfig.mouseTextLocation = location == Py_None ? -1 : ToInt(location);
++	plots::events_flag(inDict, "mouse_text_no_aux_axes", ImPlotMouseTextFlags_NoAuxAxes, outConfig.mouseTextFlags);
++	plots::events_flag(inDict, "mouse_text_no_format", ImPlotMouseTextFlags_NoFormat, outConfig.mouseTextFlags);
++	plots::events_flag(inDict, "mouse_text_always", ImPlotMouseTextFlags_ShowAlways, outConfig.mouseTextFlags);
++
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "pan_button")) outConfig.pan = ToInt(item);
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "fit_button")) outConfig.fit = ToInt(item);
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "context_menu_button")) outConfig.menu = ToInt(item);
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "box_select_button")) outConfig.select = ToInt(item);
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "box_select_cancel_button")) outConfig.select_cancel = ToInt(item);
+-	if (PyObject* item = PyDict_GetItemString(inDict, "box_select_mod_button")) outConfig.select_mod = static_cast<ImGuiKey>(ToInt(item));
++	if (PyObject* item = PyDict_GetItemString(inDict, "box_select_mod")) outConfig.select_mod = static_cast<ImGuiKey>(ToInt(item));
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "query_toggle_mod")) outConfig.query_toggle_mod = static_cast<ImGuiKey>(ToInt(item));
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "horizontal_mod")) outConfig.select_horz_mod = static_cast<ImGuiKey>(ToInt(item));
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "vertical_mod")) outConfig.select_vert_mod = static_cast<ImGuiKey>(ToInt(item));
+@@ -2717,13 +2727,14 @@
+ 	flagop("outside", ImPlotLegendFlags_Outside, outConfig);
+ 	flagop("horizontal", ImPlotLegendFlags_Horizontal, outConfig);
+ 	flagop("sort", ImPlotLegendFlags_Sort, outConfig);
++	flagop("reverse", ImPlotLegendFlags_Reverse, outConfig);
+ 
+ 	if (item.info.shownLastFrame)
+ 	{
+ 		item.info.shownLastFrame = false;
+-		if (auto plot = static_cast<mvPlot*>(item.info.parentPtr))
++		if (auto plot = dynamic_cast<mvPlot*>(item.info.parentPtr))
+ 			plot->configData._flags &= ~ImPlotFlags_NoLegend;
+-		else if (auto plot = static_cast<mvSubPlots*>(item.info.parentPtr))
++		else if (auto plot = dynamic_cast<mvSubPlots*>(item.info.parentPtr))
+ 			plot->removeFlag(ImPlotSubplotFlags_NoLegend);
+ 		item.config.show = true;
+ 	}
+@@ -2731,9 +2742,9 @@
+ 	if (item.info.hiddenLastFrame)
+ 	{
+ 		item.info.hiddenLastFrame = false;
+-		if (auto plot = static_cast<mvPlot*>(item.info.parentPtr))
++		if (auto plot = dynamic_cast<mvPlot*>(item.info.parentPtr))
+ 			plot->configData._flags |= ImPlotFlags_NoLegend;
+-		else if (auto plot = static_cast<mvSubPlots*>(item.info.parentPtr))
++		else if (auto plot = dynamic_cast<mvSubPlots*>(item.info.parentPtr))
+ 			plot->addFlag(ImPlotSubplotFlags_NoLegend);
+ 		item.config.show = false;
+ 	}
+@@ -2762,6 +2773,8 @@
+ 	flagop("skip_nan", ImPlotLineFlags_SkipNaN, outConfig.flags);
+ 	flagop("no_clip", ImPlotLineFlags_NoClip, outConfig.flags);
+ 	flagop("shaded", ImPlotLineFlags_Shaded, outConfig.flags);
++	plots::events_flag(inDict, "no_legend", ImPlotItemFlags_NoLegend, outConfig.flags);
++	plots::events_flag(inDict, "no_fit", ImPlotItemFlags_NoFit, outConfig.flags);
+ }
+ 
+ void
+@@ -2782,6 +2795,8 @@
+ 
+ 	// flags
+ 	flagop("horizontal", ImPlotBarsFlags_Horizontal, outConfig.flags);
++	plots::events_flag(inDict, "no_legend", ImPlotItemFlags_NoLegend, outConfig.flags);
++	plots::events_flag(inDict, "no_fit", ImPlotItemFlags_NoFit, outConfig.flags);
+ }
+ 
+ void
+@@ -2824,23 +2839,39 @@
+ {
+ 	if (inDict == nullptr)
+ 		return;
++	if (outConfig.value->size() < 3 && (PyDict_GetItemString(inDict, "x") || PyDict_GetItemString(inDict, "y") || PyDict_GetItemString(inDict, "y1") || PyDict_GetItemString(inDict, "y2") || PyDict_GetItemString(inDict, "reference")))
++		outConfig.value->resize(3);
+ 
+ 	bool valueChanged = false;
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "x")) { valueChanged = true; (*outConfig.value)[0] = ToDoubleVect(item); }
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "y")) { valueChanged = true; (*outConfig.value)[1] = ToDoubleVect(item); }
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "y1")) { valueChanged = true; (*outConfig.value)[1] = ToDoubleVect(item); }
+-	if (PyObject* item = PyDict_GetItemString(inDict, "y2")) { valueChanged = true; (*outConfig.value)[2] = ToDoubleVect(item); }
++	if (PyObject* item = PyDict_GetItemString(inDict, "y2"))
++	{
++		valueChanged = true;
++		(*outConfig.value)[2] = ToDoubleVect(item);
++		outConfig.explicitY2 = !(*outConfig.value)[2].empty();
++	}
++	if (PyObject* item = PyDict_GetItemString(inDict, "reference"))
++	{
++		outConfig.hasReference = item != Py_None;
++		outConfig.reference = outConfig.hasReference ? ToDouble(item) : 0.0;
++		valueChanged |= !outConfig.hasReference;
++	}
+ 
+ 	if (valueChanged)
+ 	{
+ 		if ((*outConfig.value)[1].size() != (*outConfig.value)[2].size())
+ 		{
++			outConfig.explicitY2 = false;
+ 			(*outConfig.value)[2].clear();
+ 			for (size_t i = 0; i < (*outConfig.value)[1].size(); i++)
+ 				(*outConfig.value)[2].push_back(0.0);
+ 
+ 		}
+ 	}
++	plots::events_flag(inDict, "no_legend", ImPlotItemFlags_NoLegend, outConfig.flags);
++	plots::events_flag(inDict, "no_fit", ImPlotItemFlags_NoFit, outConfig.flags);
+ }
+ 
+ void
+@@ -2848,6 +2879,8 @@
+ {
+ 	if (inDict == nullptr)
+ 		return;
++	if (outConfig.value->size() < 2 && (PyDict_GetItemString(inDict, "x") || PyDict_GetItemString(inDict, "y")))
++		outConfig.value->resize(2);
+ 
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "x")) { (*outConfig.value)[0] = ToDoubleVect(item); }
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "y")) { (*outConfig.value)[1] = ToDoubleVect(item); }
+@@ -2860,6 +2893,8 @@
+ 
+ 	// flags
+ 	flagop("horizontal", ImPlotStemsFlags_Horizontal, outConfig.flags);
++	if (PyObject* item = PyDict_GetItemString(inDict, "reference"))
++		outConfig.reference = ToDouble(item);
+ }
+ 
+ void
+@@ -2880,6 +2915,8 @@
+ 	// flags
+ 	flagop("pre_step", ImPlotStairsFlags_PreStep, outConfig.flags);
+ 	flagop("shaded", ImPlotStairsFlags_Shaded, outConfig.flags);
++	plots::events_flag(inDict, "no_legend", ImPlotItemFlags_NoLegend, outConfig.flags);
++	plots::events_flag(inDict, "no_fit", ImPlotItemFlags_NoFit, outConfig.flags);
+ }
+ 
+ void
+@@ -2917,6 +2954,8 @@
+ 
+ 	// flags
+ 	flagop("no_clip", ImPlotScatterFlags_NoClip, outConfig.flags);
++	plots::events_flag(inDict, "no_legend", ImPlotItemFlags_NoLegend, outConfig.flags);
++	plots::events_flag(inDict, "no_fit", ImPlotItemFlags_NoFit, outConfig.flags);
+ }
+ 
+ void
+@@ -2924,8 +2963,11 @@
+ {
+ 	if (inDict == nullptr)
+ 		return;
++	if (outConfig.value->size() < 2 && (PyDict_GetItemString(inDict, "x") || PyDict_GetItemString(inDict, "y")))
++		outConfig.value->resize(2);
+ 
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "x")) { (*outConfig.value)[0] = ToDoubleVect(item); }
++	if (PyObject* item = PyDict_GetItemString(inDict, "y")) { (*outConfig.value)[1] = ToDoubleVect(item); }
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "xbins")) { outConfig.xbins = ToInt(item); }
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "ybins")) { outConfig.ybins = ToInt(item); }
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "xmin_range")) { outConfig.xmin = ToDouble(item); }
+@@ -3012,6 +3054,8 @@
+ 
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "x")) { (*outConfig.value)[0] = ToDoubleVect(item); }
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "y")) { (*outConfig.value)[1] = ToDoubleVect(item); }
++	plots::events_flag(inDict, "no_legend", ImPlotItemFlags_NoLegend, outConfig.flags);
++	plots::events_flag(inDict, "no_fit", ImPlotItemFlags_NoFit, outConfig.flags);
+ }
+ 
+ void
+@@ -3019,6 +3063,8 @@
+ {
+ 	if (inDict == nullptr)
+ 		return;
++	if (outConfig.value->size() < 1 && (PyDict_GetItemString(inDict, "x")))
++		outConfig.value->resize(1);
+ 
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "x")) { (*outConfig.value)[0] = ToDoubleVect(item); }
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "bins")) { outConfig.bins = ToInt(item); }
+@@ -3049,6 +3095,8 @@
+ {
+ 	if (inDict == nullptr)
+ 		return;
++	if (outConfig.value->size() < 1 && (PyDict_GetItemString(inDict, "values")))
++		outConfig.value->resize(1);
+ 
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "format")) outConfig.format = ToString(item);
+ 	if (PyObject* item = PyDict_GetItemString(inDict, "x")) outConfig.x = ToDouble(item);
+@@ -3072,6 +3120,11 @@
+ 	};
+ 
+ 	// pie chart flags
++	flagop("exploding", ImPlotPieChartFlags_Exploding, outConfig.flags);
++	if (PyObject* item = PyDict_GetItemString(inDict, "label_formatter"))
++		plots::set_pie_formatter(outConfig, item);
++	else if (PyDict_GetItemString(inDict, "values") || PyDict_GetItemString(inDict, "labels"))
++		plots::invalidate_format(outConfig.labelFormatter);
+ 	flagop("normalize", ImPlotPieChartFlags_Normalize, outConfig.flags);
+ 	flagop("ignore_hidden", ImPlotPieChartFlags_IgnoreHidden, outConfig.flags);
+ }
+@@ -3277,16 +3330,12 @@
+ 	if (item.info.shownLastFrame)
+ 	{
+ 		item.info.shownLastFrame = false;
+-		if (auto plot = static_cast<mvPlot*>(item.info.parentPtr))
+-			plot->configData._flags &= ~ImPlotFlags_NoLegend;
+ 		item.config.show = true;
+ 	}
+ 
+ 	if (item.info.hiddenLastFrame)
+ 	{
+ 		item.info.hiddenLastFrame = false;
+-		if (auto plot = static_cast<mvPlot*>(item.info.parentPtr))
+-			plot->configData._flags |= ImPlotFlags_NoLegend;
+ 		item.config.show = false;
+ 	}
+ }
+@@ -3296,6 +3345,11 @@
+ {
+ 	if (outDict == nullptr)
+ 		return;
++
++	PyDict_SetItemString(outDict, "mouse_text_location", mvPyObject(inConfig.mouseTextLocation == -1 ? GetPyNone() : ToPyInt(inConfig.mouseTextLocation)));
++	PyDict_SetItemString(outDict, "mouse_text_no_aux_axes", mvPyObject(ToPyBool(inConfig.mouseTextFlags & ImPlotMouseTextFlags_NoAuxAxes)));
++	PyDict_SetItemString(outDict, "mouse_text_no_format", mvPyObject(ToPyBool(inConfig.mouseTextFlags & ImPlotMouseTextFlags_NoFormat)));
++	PyDict_SetItemString(outDict, "mouse_text_always", mvPyObject(ToPyBool(inConfig.mouseTextFlags & ImPlotMouseTextFlags_ShowAlways)));
+ 
+ 	PyDict_SetItemString(outDict, "pan_button", mvPyObject(ToPyInt(inConfig.pan)));
+ 	PyDict_SetItemString(outDict, "pan_mod", mvPyObject(ToPyInt(inConfig.pan_mod)));
+@@ -3431,6 +3485,7 @@
+ 	checkbitset("outside", ImPlotLegendFlags_Outside, inConfig.flags);
+ 	checkbitset("no_buttons", ImPlotLegendFlags_NoButtons, inConfig.flags);
+ 	checkbitset("sort", ImPlotLegendFlags_Sort, inConfig.flags);
++	checkbitset("reverse", ImPlotLegendFlags_Reverse, inConfig.flags);
+ }
+ 
+ void
+@@ -3453,6 +3508,8 @@
+ 	checkbitset("skip_nan", ImPlotLineFlags_SkipNaN, inConfig.flags);
+ 	checkbitset("no_clip", ImPlotLineFlags_NoClip, inConfig.flags);
+ 	checkbitset("shaded", ImPlotLineFlags_Shaded, inConfig.flags);
++	PyDict_SetItemString(outDict, "no_legend", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoLegend)));
++	PyDict_SetItemString(outDict, "no_fit", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoFit)));
+ }
+ 
+ void
+@@ -3460,6 +3517,9 @@
+ {
+ 	if (outDict == nullptr)
+ 		return;
++	PyDict_SetItemString(outDict, "reference", mvPyObject(inConfig.hasReference ? ToPyDouble(inConfig.reference) : GetPyNone()));
++	PyDict_SetItemString(outDict, "no_legend", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoLegend)));
++	PyDict_SetItemString(outDict, "no_fit", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoFit)));
+ }
+ 
+ void
+@@ -3478,6 +3538,8 @@
+ 
+ 	// bar flags
+ 	checkbitset("horizontal", ImPlotBarsFlags_Horizontal, inConfig.flags);
++	PyDict_SetItemString(outDict, "no_legend", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoLegend)));
++	PyDict_SetItemString(outDict, "no_fit", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoFit)));
+ }
+ 
+ 
+@@ -3495,6 +3557,7 @@
+ 
+ 	// flags
+ 	checkbitset("horizontal", ImPlotStemsFlags_Horizontal, inConfig.flags);
++	PyDict_SetItemString(outDict, "reference", mvPyObject(ToPyDouble(inConfig.reference)));
+ }
+ 
+ void
+@@ -3534,6 +3597,8 @@
+ 	// stair flags
+ 	checkbitset("pre_step", ImPlotStairsFlags_PreStep, inConfig.flags);
+ 	checkbitset("shaded", ImPlotStairsFlags_Shaded, inConfig.flags);
++	PyDict_SetItemString(outDict, "no_legend", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoLegend)));
++	PyDict_SetItemString(outDict, "no_fit", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoFit)));
+ }
+ 
+ void
+@@ -3566,6 +3631,8 @@
+ 
+ 	// flags
+ 	checkbitset("no_clip", ImPlotScatterFlags_NoClip, inConfig.flags);
++	PyDict_SetItemString(outDict, "no_legend", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoLegend)));
++	PyDict_SetItemString(outDict, "no_fit", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoFit)));
+ }
+ 
+ void
+@@ -3647,6 +3714,8 @@
+ {
+ 	if (outDict == nullptr)
+ 		return;
++	PyDict_SetItemString(outDict, "no_legend", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoLegend)));
++	PyDict_SetItemString(outDict, "no_fit", mvPyObject(ToPyBool(inConfig.flags & ImPlotItemFlags_NoFit)));
+ }
+ 
+ void
+@@ -3701,6 +3770,8 @@
+ 	};
+ 
+ 	// pie chart flags
++	checkbitset("exploding", ImPlotPieChartFlags_Exploding, inConfig.flags);
++	PyDict_SetItemString(outDict, "label_formatter", plots::pie_formatter(inConfig));
+ 	checkbitset("normalize", ImPlotPieChartFlags_Normalize, inConfig.flags);
+ 	checkbitset("ignore_hidden", ImPlotPieChartFlags_IgnoreHidden, inConfig.flags);
+ }
+--- a/src/mvPlotting.h
++++ b/src/mvPlotting.h
+@@ -3,6 +3,7 @@
+ #include "mvItemRegistry.h"
+ #include <array>
+ #include "lines/style.h"
++#include "plots/scales.h"
+ #include <implot_internal.h>
+ 
+ struct mvPlotConfig;
+@@ -182,11 +183,15 @@
+ 
+ struct mvShadeSeriesConfig : _mvBasicSeriesConfig
+ {
++    bool hasReference = false;
++    bool explicitY2 = false;
++    double reference = 0.0;
+     ImPlotShadedFlags flags = ImPlotShadedFlags_None;
+ };
+ 
+ struct mvStemSeriesConfig : _mvBasicSeriesConfig
+ {
++    double reference = 0.0;
+     ImPlotStemsFlags flags = ImPlotStemsFlags_None;
+ };
+ 
+@@ -306,6 +311,7 @@
+ 
+ struct mvPieSeriesConfig : _mvBasicSeriesConfig
+ {
++    std::shared_ptr<plots::FormatState> labelFormatter;
+     double                   x = 0.0;
+     double                   y = 0.0;
+     double                   radius = 0.5;
+@@ -389,15 +395,20 @@
+ {
+     ImPlotAxisFlags          flags = ImPlotAxisFlags_None;
+     ImAxis                   axis = ImAxis_X1;
++    bool                     requestedFit = false;
+     bool                     setLimits = false;
+     bool                     setLimitsRange = false;
+     bool                     setZoomRange = false;
++    std::vector<std::pair<double,double>> knots;
++    unsigned long long transformRevision = 0;
++    bool keepDefaultTicks = false;
++    std::shared_ptr<plots::FormatState> tickFormatter;
+     ImPlotScale              scale = ImPlotScale_Linear;
+     std::string              formatter;
+-    ImVec2                   limits;
+-    ImVec2                   limits_actual;
+-    ImVec2                   constraints_range;
+-    ImVec2                   zoom_range;
++    ImPlotPoint              limits = {0, 0};
++    ImPlotPoint              limits_actual = {0, 0};
++    ImPlotPoint              constraints_range = {0, 0};
++    ImPlotPoint              zoom_range = {0, 0};
+     std::vector<std::string> labels;
+     std::vector<double>      labelLocations;
+     std::vector<const char*> clabels; // to prevent conversion from string to char* every frame
+@@ -405,6 +416,9 @@
+ 
+ struct mvPlotConfig
+ {
++    ImPlotLocation mouseTextLocation = -1;
++    ImPlotMouseTextFlags mouseTextFlags = ImPlotMouseTextFlags_None;
++    bool cancelSelection = false;
+     ImGuiMouseButton             pan;                   // LMB    enables panning when held,
+     ImGuiKey                     pan_mod;               // none   optional modifier that must be held for panning/fitting
+     ImGuiMouseButton             fit;                   // LMB    initiates fit when double clicked
+@@ -453,7 +467,7 @@
+     void handleSpecificKeywordArgs(PyObject* dict) override { DearPyGui::set_configuration(dict, configData); }
+     void getSpecificConfiguration(PyObject* dict) override { DearPyGui::fill_configuration_dict(configData, dict); }
+     inline void onChildRemoved(std::shared_ptr<mvAppItem> item) { if (item->type == mvAppItemType::mvPlotLegend){ configData.flags |= ImPlotSubplotFlags_NoLegend; configData.flags &= ~ImPlotSubplotFlags_ShareItems;}}
+-    inline void onChildAdd(std::shared_ptr<mvAppItem> item) { if (item->type == mvAppItemType::mvPlotLegend) { configData.flags &= ~ImPlotSubplotFlags_NoLegend; configData.flags |= ImPlotSubplotFlags_ShareItems;}}
++    inline void onChildAdd(std::shared_ptr<mvAppItem> item) { if (item->type == mvAppItemType::mvPlotLegend) { if (item->config.show) configData.flags &= ~ImPlotSubplotFlags_NoLegend; else configData.flags |= ImPlotSubplotFlags_NoLegend; configData.flags |= ImPlotSubplotFlags_ShareItems;}}
+     inline void addFlag(ImPlotSubplotFlags flag) { configData.flags |= flag; }
+     inline void removeFlag(ImPlotSubplotFlags flag){ configData.flags &= ~flag; }
+ };
+@@ -597,7 +611,7 @@
+     void setDataSource(mvUUID dataSource) override { DearPyGui::set_data_source(*this, dataSource, configData.value); }
+     void* getValue() override { return &configData.value; }
+     PyObject* getPyValue() override { return ToPyList(*configData.value); }
+-    void setPyValue(PyObject* value) override { *configData.value = ToVectVectDouble(value); }
++    void setPyValue(PyObject* value) override { plots::set_shade_data(configData, value); }
+ };
+ 
+ class mvStairSeries : public mvAppItem
+@@ -717,7 +731,7 @@
+     void setDataSource(mvUUID dataSource) override { DearPyGui::set_data_source(*this, dataSource, configData.value); }
+     void* getValue() override { return &configData.value; }
+     PyObject* getPyValue() override { return ToPyList(*configData.value); }
+-    void setPyValue(PyObject* value) override { *configData.value = ToVectVectDouble(value); }
++    void setPyValue(PyObject* value) override { *configData.value = ToVectVectDouble(value); plots::invalidate_format(configData.labelFormatter); }
+ };
+ 
+ class mvLabelSeries : public mvAppItem
+@@ -842,4 +856,31 @@
+     void draw(ImDrawList* drawlist, float x, float y) override { DearPyGui::draw_plot(drawlist, *this, configData); }
+     void handleSpecificKeywordArgs(PyObject* dict) override { DearPyGui::set_configuration(dict, configData); }
+     void getSpecificConfiguration(PyObject* dict) override { DearPyGui::fill_configuration_dict(configData, dict); }
+-};
+\ No newline at end of file
++};
++// Dummy entries and event subscriptions have independent DPG lifetimes. Neither
++// owns a data array, so set_value/source cannot accidentally alias a real series.
++class mvDummySeries final : public mvAppItem
++{
++public:
++    using mvAppItem::mvAppItem;
++    void draw(ImDrawList*, float, float) override;
++};
++
++class mvPlotEventHandler final : public mvAppItem
++{
++public:
++    using mvAppItem::mvAppItem;
++    std::vector<std::string> events;
++    void draw(ImDrawList*, float, float) override {}
++    void handleSpecificKeywordArgs(PyObject* dict) override {
++        if (dict)
++            if (auto* names = PyDict_GetItemString(dict, "events"))
++                events = ToStringVect(names);
++    }
++    void getSpecificConfiguration(PyObject* dict) override {
++        mvPyObject names(PyTuple_New(events.size()));
++        for (size_t i = 0; i < events.size(); ++i)
++            PyTuple_SetItem(names, i, PyUnicode_FromString(events[i].c_str()));
++        PyDict_SetItemString(dict, "events", names);
++    }
++};
+--- a/src/mvPyUtils.cpp
++++ b/src/mvPyUtils.cpp
+@@ -1316,19 +1316,22 @@
+ 
+     else if (PyObject_CheckBuffer(value))
+     {
+-        Py_buffer buffer_info;
+-
+-        if (!PyObject_GetBuffer(value, &buffer_info,
+-                                PyBUF_CONTIG_RO | PyBUF_FORMAT))
+-        {
+-            auto BufferViewer = BufferViewFunctionsFloat(buffer_info);
+-            const Py_ssize_t size = buffer_info.len / buffer_info.itemsize;
++        Py_buffer buffer_info{};
++        if (PyObject_GetBuffer(value, &buffer_info, PyBUF_STRIDES | PyBUF_FORMAT) < 0)
++            return items;
++        const Py_ssize_t size = buffer_info.len / buffer_info.itemsize;
++        if (buffer_info.ndim == 1 && (!strcmp(buffer_info.format,"d") || !strcmp(buffer_info.format,"f"))) {
+             items.reserve(size);
+-            for (Py_ssize_t i = 0; i < size; ++i)
+-            {
+-                items.emplace_back(BufferViewer(buffer_info, i));
++            const auto stride = buffer_info.strides ? buffer_info.strides[0] : buffer_info.itemsize;
++            for (Py_ssize_t i=0; i<size; ++i) {
++                auto src = static_cast<const char*>(buffer_info.buf) + i*stride;
++                if (*buffer_info.format=='d') { double v; memcpy(&v,src,sizeof v); items.push_back(v); }
++                else { float v; memcpy(&v,src,sizeof v); items.push_back(v); }
+             }
+-        }
++        } else if (PyBuffer_IsContiguous(&buffer_info,'C')) {
++            auto view = BufferViewFunctionsFloat(buffer_info);
++            if (view) for (Py_ssize_t i=0; i<size; ++i) items.emplace_back(view(buffer_info,i));
++        } else PyErr_SetString(PyExc_TypeError,"Unsupported non-contiguous series buffer");
+         PyBuffer_Release(&buffer_info);
+     }
+ 
+@@ -1968,7 +1971,9 @@
+         case mvPyDataType::UUIDList:      return "Union[List[int], Tuple[int, ...]]";
+         case mvPyDataType::Callable:      return "Callable";
+         case mvPyDataType::Dict:          return "dict";
++        case mvPyDataType::ListDoubleList:
+         case mvPyDataType::ListFloatList: return "List[List[float]]";
++        case mvPyDataType::ListAny:       return "List[Any]";
+         case mvPyDataType::ListStrList:   return "List[List[str]]";
+         case mvPyDataType::None:          return "None";
+         case mvPyDataType::Object:        return "Any";
+@@ -2256,7 +2261,7 @@
+     stub.open(directory + "/_dearpygui.pyi");
+ 
+     stub << "from typing import List, Any, Callable, Union, Tuple\n";
+-    stub << "from dearpygui._dearpygui import *\n\n";
++    stub << "from dearpygui._dearpygui import *\nimport dearpygui._dearpygui as internal_dpg\n\n";
+     stub << "##########################################################\n";
+     stub << "# This file is generated automatically by mvPythonParser #\n";
+     stub << "##########################################################\n\n";
+@@ -2296,7 +2301,7 @@
+         }
+ 
+         for (const auto& args : parser.second.keyword_elements)
+-            stub << ", " << args.name << ": " << PythonDataTypeActual(args.type) << " =''";
++            stub << ", " << args.name << ": " << PythonDataTypeActual(args.type) << " =" << (parser.second.internal || !strcmp(args.name,"zoom_rate") ? args.default_value : "...");
+ 
+         if (parser.second.unspecifiedKwargs)
+             stub << ", **kwargs";
+@@ -2544,7 +2549,7 @@
+         stream << "\n\t\t" << PythonDataTypeActual(parser.second.returnType);
+         stream << "\n\t\"\"\"";
+ 
+-        stream << "\n\ttry:";
++        stream << "\n\twidget = None\n\ttry:";
+ 
+         for (const auto& args : parser.second.deprecated_elements)
+         {
+@@ -2607,7 +2612,7 @@
+         stream << "\t\tinternal_dpg.push_container_stack(widget)\n";
+         stream << "\t\tyield widget\n";
+         stream << "\tfinally:\n";
+-        stream << "\t\tinternal_dpg.pop_container_stack()\n";
++        stream << "\t\tif widget is not None: internal_dpg.pop_container_stack()\n";
+ 
+     }
+ 
+--- a/thirdparty/implot/implot.cpp
++++ b/thirdparty/implot/implot.cpp
+@@ -135,6 +135,7 @@
+ #include "lines/hooks.h"
+ 
+ #include <stdlib.h>
++#include <unordered_map>
+ 
+ // Support for pre-1.82 versions. Users on 1.82+ can use 0 (default) flags to mean "all corners" but in order to support older versions we are more explicit.
+ #if (IMGUI_VERSION_NUM < 18102) && !defined(ImDrawFlags_RoundCornersAll)
+@@ -688,10 +689,12 @@
+                              && (!ImHasFlag(items.Legend.Flags, ImPlotLegendFlags_NoHighlightItem)
+                              || !ImHasFlag(items.Legend.Flags, ImPlotLegendFlags_NoHighlightAxis));
+ 
++        // Hit testing also applies to passive entries. Keep it independent of
++        // highlight styling and clip the visible part when the legend scrolls.
++        item->LegendHoverRect = label_bb;
++        item->LegendHoverRect.ClipWith(items.Legend.RectClamped);
++        item->LegendHovered = hovered && item->LegendHoverRect.Contains(ImGui::GetMousePos());
+         if (can_hover) {
+-            item->LegendHoverRect.Min = icon_bb.Min;
+-            item->LegendHoverRect.Max = label_bb.Max;
+-            item->LegendHovered = true;
+             col_txt_hl = ImMixU32(col_txt, col_item, 64);
+             any_item_hovered = true;
+         }
+@@ -1608,7 +1611,9 @@
+         ImPlotTimeUnit unit = axis.Vertical
+                             ? GetUnitForRange(axis.Range.Size() / (gp.CurrentPlot->PlotRect.GetHeight() / 100)) // TODO: magic value!
+                             : GetUnitForRange(axis.Range.Size() / (gp.CurrentPlot->PlotRect.GetWidth() / 100)); // TODO: magic value!
+-        FormatDateTime(ImPlotTime::FromDouble(value), buff, size, GetDateTimeFmt(TimeFormatMouseCursor, unit));
++        // Deferred formatters signal a cache miss with -1. Keep ImPlot's date/time fallback.
++        if (axis.Formatter == Formatter_Default || axis.Formatter(value, buff, size, axis.FormatterData) < 0)
++            FormatDateTime(ImPlotTime::FromDouble(value), buff, size, GetDateTimeFmt(TimeFormatMouseCursor, unit));
+     }
+     else {
+         if (round)
+@@ -1677,7 +1682,13 @@
+     if (align) {
+         count_T = count_B = 0;
+         float delta_T, delta_B;
+-        align->Update(pad_T,pad_B,delta_T,delta_B);
++        // Share all space outside the data rectangle, including external legends.
++        const float before = plot.CanvasRect.Min.y - plot.FrameRect.Min.y;
++        const float after = plot.FrameRect.Max.y - plot.CanvasRect.Max.y;
++        float totalA = pad_T + before, totalB = pad_B + after;
++        align->Update(totalA,totalB,delta_T,delta_B);
++        pad_T = totalA - before;
++        pad_B = totalB - after;
+         for (int i = IMPLOT_NUM_X_AXES; i-- > 0;) {
+             ImPlotAxis& axis = plot.XAxis(i);
+             if (!axis.Enabled)
+@@ -1759,7 +1770,13 @@
+     if (align) {
+         count_L = count_R = 0;
+         float delta_L, delta_R;
+-        align->Update(pad_L,pad_R,delta_L,delta_R);
++        // Share all space outside the data rectangle, including external legends.
++        const float before = plot.CanvasRect.Min.x - plot.FrameRect.Min.x;
++        const float after = plot.FrameRect.Max.x - plot.CanvasRect.Max.x;
++        float totalA = pad_L + before, totalB = pad_R + after;
++        align->Update(totalA,totalB,delta_L,delta_R);
++        pad_L = totalA - before;
++        pad_R = totalB - after;
+         for (int i = IMPLOT_NUM_Y_AXES; i-- > 0;) {
+             ImPlotAxis& axis = plot.YAxis(i);
+             if (!axis.Enabled)
+@@ -2466,6 +2483,44 @@
+ // SetupFinish
+ //-----------------------------------------------------------------------------
+ 
++// Generate automatic labels separately: locator overlap reduction must never
++// suppress explicit ticks. Compare positions on the same level, not label text.
++static void LocateAndMergeTicks(ImPlotAxis& axis, float pixels, bool vertical) {
++    const bool time_formatter = axis.Locator == Locator_Time && axis.Formatter != Formatter_Default;
++    if (axis.Ticker.TickCount() == 0 && !time_formatter) {
++        axis.Locator(axis.Ticker, axis.Range, pixels, vertical, axis.Formatter, axis.FormatterData);
++        return;
++    }
++    // Locators measure the labels before merging. Reuse the manual label
++    // during measurement so a discarded duplicate cannot start a callback.
++    struct MergedLabels {
++        const ImPlotAxis& axis;
++        std::unordered_map<double, const char*> manual;
++    } labels{axis, {}};
++    for (const ImPlotTick& tick : axis.Ticker.Ticks)
++        labels.manual.emplace(tick.PlotPos, tick.ShowLabel ? axis.Ticker.GetText(tick) : "");
++    const auto format = [](double value, char* buf, int size, void* data) -> int {
++        const auto& labels = *static_cast<MergedLabels*>(data);
++        auto it = labels.manual.find(value);
++        if (it != labels.manual.end())
++            return ImFormatString(buf, size, "%s", it->second);
++        return labels.axis.Formatter(value, buf, size, labels.axis.FormatterData);
++    };
++    ImPlotTicker generated;
++    generated.Levels = axis.Ticker.Levels;
++    axis.Locator(generated, axis.Range, pixels, vertical, format, &labels);
++    for (const ImPlotTick& tick : generated.Ticks) {
++        const bool manual = labels.manual.count(tick.PlotPos) != 0;
++        if (tick.Level == 0 && manual)
++            continue;
++        char buf[IMPLOT_LABEL_MAX_SIZE];
++        const char* text = tick.ShowLabel ? generated.GetText(tick) : nullptr;
++        if (time_formatter && !manual && tick.ShowLabel && axis.Formatter(tick.PlotPos, buf, sizeof(buf), axis.FormatterData) >= 0)
++            text = buf;
++        axis.Ticker.AddTick(tick.PlotPos, tick.Major, tick.Level, tick.ShowLabel, text);
++    }
++}
++
+ void SetupFinish() {
+     IM_ASSERT_USER_ERROR(GImPlot != nullptr, "No current context. Did you call ImPlot::CreateContext() or ImPlot::SetCurrentContext()?");
+     ImPlotContext& gp = *GImPlot;
+@@ -2574,7 +2629,7 @@
+     for (int i = 0; i < IMPLOT_NUM_Y_AXES; i++) {
+         ImPlotAxis& axis = plot.YAxis(i);
+         if (axis.WillRender() && axis.ShowDefaultTicks && plot_height > 0) {
+-            axis.Locator(axis.Ticker, axis.Range, plot_height, true, axis.Formatter, axis.FormatterData);
++            LocateAndMergeTicks(axis, plot_height, true);
+         }
+     }
+ 
+@@ -2587,7 +2642,7 @@
+     for (int i = 0; i < IMPLOT_NUM_X_AXES; i++) {
+         ImPlotAxis& axis = plot.XAxis(i);
+         if (axis.WillRender() && axis.ShowDefaultTicks && plot_width > 0) {
+-            axis.Locator(axis.Ticker, axis.Range, plot_width, false, axis.Formatter, axis.FormatterData);
++            LocateAndMergeTicks(axis, plot_width, false);
+         }
+     }
+ 
+@@ -4108,7 +4163,12 @@
+ 
+     ImGui::KeepAliveID(id);
+     if (input) {
+-        // middle point
++        // The entire body may be grabbed. Leave the border for edges and
++        // corners, which have their own active IDs.
++        ImRect body = rect;
++        body.Expand(-DRAG_GRAB_HALF_SIZE);
++        if (!body.IsInverted())
++            b_rect = body;
+         clicked = ImGui::ButtonBehavior(b_rect,id,&hovered,&held);
+         if (out_clicked) *out_clicked = clicked;
+         if (out_hovered) *out_hovered = hovered;
+@@ -4180,13 +4240,9 @@
+     }
+ 
+     const bool mouse_inside = rect_grab.Contains(ImGui::GetMousePos());
+-    const bool mouse_clicked = ImGui::IsMouseClicked(0);
+-    const bool mouse_down = ImGui::IsMouseDown(0);
+-    if (input && mouse_inside) {
+-        if (out_clicked) *out_clicked = *out_clicked || mouse_clicked;
+-        if (out_hovered) *out_hovered = true;
+-        if (out_held)    *out_held    = *out_held    || mouse_down;
+-    }
++    // Mere entry with the mouse button already held is not a capture.
++    if (input && mouse_inside && out_hovered)
++        *out_hovered = true;
+ 
+     PushPlotClipRect();
+     ImDrawList& DrawList = *GetPlotDrawList();
+--- a/thirdparty/implot/implot_items.cpp
++++ b/thirdparty/implot/implot_items.cpp
+@@ -293,8 +293,11 @@
+     if (just_created != nullptr)
+         *just_created = Items.GetItem(id) == nullptr;
+     ImPlotItem* item = Items.GetOrAddItem(id);
+-    if (item->SeenThisFrame)
++    // A hidden registration must not permanently suppress a second visible
++    // series that shares its native ID in a subplot group.
++    if (item->SeenThisFrame && item->NameOffset >= 0)
+         return item;
++    item->NameOffset = -1;
+     item->SeenThisFrame = true;
+     int idx = Items.GetItemIndex(item);
+     item->ID = id;
+@@ -303,9 +306,7 @@
+         item->NameOffset = Items.Legend.Labels.size();
+         Items.Legend.Labels.append(label_id, label_id + strlen(label_id) + 1);
+     }
+-    else {
+-        item->Show = true;
+-    }
++    // Visibility belongs to the item, independent of the presence of its label.
+     return item;
+ }
+ 
+--- a/dearpygui/_header.py
++++ b/dearpygui/_header.py
+@@ -61,7 +61,16 @@
+ 
+ def configure_item(item : Union[int, str], **kwargs) -> None:
+ 	"""Configures an item after creation."""
+-	internal_dpg.configure_item(item, **kwargs)
++	_events_validate(None, item, kwargs)
++	_scales_validate(None, item, kwargs)
++	if "vertical" in kwargs and _plot("frame","alignment",item) is not None:
++		vertical = kwargs.pop("vertical")
++		if type(vertical) is not bool:
++			raise TypeError("Expected vertical bool")
++		internal_dpg.configure_item(item, **kwargs)
++		_plot("frame","align",item,vertical)
++	else:
++		internal_dpg.configure_item(item, **kwargs)
+ 
+ def configure_app(**kwargs) -> None:
+ 	"""Configures an item after creation."""

@@ -23,7 +23,7 @@ struct State {
 bool prepare(mvLineSeriesConfig&, PyObject* args, PyObject* kwargs);
 void describe(const State&, PyObject*);
 void setValue(mvLineSeriesConfig&,PyObject*);
-void plot(const char*,const mvLineSeriesConfig&);
+void plot(const char*,const mvLineSeriesConfig&,Trace* trace=nullptr);
 void reset();
 void retry();
 void finish();

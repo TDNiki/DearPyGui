@@ -12,6 +12,10 @@
 *.html text
 *.sh   text eol=lf
 scripts/lines/integration.patch text eol=lf
+scripts/lines/plot.patch text eol=lf
+scripts/lines/generate.py text eol=lf
+src/lines/* text eol=lf
+src/plots/* text eol=lf
 *.yml  text
 *.ttf  binary
 *.png  binary
