@@ -19,3 +19,6 @@ src/CMakeFiles/
 thirdparty/CMakeFiles/
 thirdparty/Makefile
 thirdparty/cmake_install.cmake
+
+# Private specifications, review notes and test evidence
+/local-docs/

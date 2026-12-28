@@ -5,19 +5,67 @@ import hashlib
 import json
 import subprocess
 from zipfile import ZipFile, ZIP_DEFLATED
+from build import VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "build/lines"
+EVIDENCE = ROOT / "local-docs/reports/lines"
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def retest_kit():
+    # Offline runner and binary wheels only, independent of historical pilot logs.
+    files={}
+    for pattern in ("LICENSE","Run_Full_Tests.bat","Run_Render_Retest.bat","testing/lines/*.py",
+                    "testing/lines/geometry_test.cpp","src/lines/geometry.h",
+                    "docs/lines/RUN_TESTS.md"):
+        for path in ROOT.glob(pattern):
+            files[path.relative_to(ROOT).as_posix()]=path
+    files["source/testing/simple_tests.py"]=WORK/"baseline/testing/simple_tests.py"
+    for abi in ("310","313"):
+        name=f"numpy-2.2.6-cp{abi}-cp{abi}-win_amd64.whl"
+        files["deps/"+name]=WORK/"deps"/name
+    for folder,version,abi in (("lines",VERSION,"310"),("lines",VERSION,"313"),
+                               ("lines","2.3.1+lines.2","310"),("baseline","2.3.1","310")):
+        path=ROOT/"dist"/folder/f"dearpygui-{version}-cp{abi}-cp{abi}-win_amd64.whl"
+        sidecar=path.with_suffix(".whl.sha256")
+        if digest(path.read_bytes())!=sidecar.read_text("ascii").split()[0]:
+            raise ValueError(f"Incorrect SHA-256: {path.name}")
+        with ZipFile(path) as wheel:
+            if wheel.testzip():
+                raise ValueError(f"Corrupted wheel: {path.name}")
+            if version==VERSION:
+                manifest=wheel.read(f"dearpygui-{version}.dist-info/revision.txt").decode()
+                for source in [*(ROOT/"src/lines").iterdir(),ROOT/"scripts/lines/integration.patch"]:
+                    if source.is_file() and digest(source.read_bytes()) not in manifest:
+                        raise ValueError(f"Stale {path.name}: {source.name}")
+        for item in (path,sidecar):
+            files[item.relative_to(ROOT).as_posix()]=item
+    out=ROOT/"dist/lines"/f"DPG-LINE-01-retest-{VERSION.split('+')[-1]}-win64.zip"
+    sums=[]
+    with ZipFile(out,"w",compression=ZIP_DEFLATED,compresslevel=5) as z:
+        for name,path in sorted(files.items()):
+            contents=path.read_bytes()
+            z.writestr(name,contents)
+            sums.append(f"{digest(contents)}  {name}\n")
+        z.writestr("SHA256SUMS.txt","".join(sums))
+    with ZipFile(out) as z:
+        for row in z.read("SHA256SUMS.txt").decode().splitlines():
+            sha,name=row.split("  ",1)
+            if digest(z.read(name))!=sha:
+                raise ValueError(f"Corrupt kit: {name}")
+    checksum=digest(out.read_bytes())
+    out.with_suffix(".zip.sha256").write_text(f"{checksum}  {out.name}\n","ascii")
+    print(f"{out}: {len(files)} verified files, SHA256 {checksum}")
+
+
 def build(source):
-    docs = ROOT / "docs/lines"
+    docs = ROOT / "local-docs/lines"
     dest = ROOT / "dist/lines"
-    html = dest / "DPG-LINE-01.html"
+    html = docs / "DPG-LINE-01.html"
     subprocess.run(["pandoc", "-f", "gfm", "--standalone", "--embed-resources",
                     "--toc", "--toc-depth=2", "--no-highlight", "--css=style.css",
                     "-M", "lang=ru", "-M", "pagetitle=DPG-LINE-01",
@@ -25,7 +73,9 @@ def build(source):
                    cwd=docs, check=True)
     if "data:image/png;base64" not in html.read_text("utf8"):
         raise ValueError("Missing embedded screenshot")
-    paths = {}
+    paths = {name: ROOT/name for name in ("Run_Full_Tests.bat","Run_Render_Retest.bat")}
+    for path in dest.glob("dearpygui-2.3.1+lines.2-cp310-*.whl*"):
+        paths[path.relative_to(ROOT).as_posix()] = path
     for folder in ("scripts/lines", "testing/lines", "src/lines", "docs/lines"):
         for path in (ROOT/folder).iterdir():
             if path.is_file():
@@ -39,32 +89,32 @@ def build(source):
         if path.is_file() and path.read_bytes() != (source/"src/lines"/path.name).read_bytes():
             raise ValueError(f"Stale source export: {path.name}")
     for folder in ("pilot", "final-pilot", "images"):
-        for path in (WORK/folder).iterdir():
+        for path in ((EVIDENCE if folder!="images" else WORK)/folder).iterdir():
             if path.is_file():
                 paths["evidence/"+folder+"/"+path.name] = path
     for file in ("geometry.log", "reference.log", "api.log", "renderer.log", "regression.log",
                  "stock.log", "cycles-full.log", "pilot-summary.md", "final-summary.md",
                  "release310.log", "release313.log", "demo.json", "offline-build.log", "offline-check.json"):
-        paths["evidence/"+file] = WORK/file
-    for folder in ("dist/lines", "dist/baseline"):
-        for path in (ROOT/folder).glob("*.whl*"):
+        paths["evidence/"+file] = (EVIDENCE if file.endswith((".json", ".md")) else WORK)/file
+    for folder, version in (("dist/lines", VERSION), ("dist/baseline", "2.3.1")):
+        for path in (ROOT/folder).glob(f"dearpygui-{version}-*.whl*"):
             paths[path.relative_to(ROOT).as_posix()] = path
     for abi in ("310","313"):
-        wheel = next(dest.glob(f"*cp{abi}*.whl"))
+        wheel = dest/f"dearpygui-{VERSION}-cp{abi}-cp{abi}-win_amd64.whl"
         with ZipFile(wheel) as z:
             assert z.testzip() is None
             assert digest((ROOT/"scripts/lines/integration.patch").read_bytes()) in z.read(
-                "dearpygui-2.3.1+lines.1.dist-info/revision.txt").decode()
+                f"dearpygui-{VERSION}.dist-info/revision.txt").decode()
             if abi=="310":
                 module = digest(z.read("dearpygui/_dearpygui.pyd"))
-                runs = list((WORK/"final-pilot").glob("*.json"))
+                runs = list((EVIDENCE/"final-pilot").glob("*.json"))
                 assert len(runs)==12
                 for run in runs:
                     data = json.loads(run.read_bytes())
                     if data["mode"] != "A":
                         assert data["sha256_pyd"] == module
         for flavor in ("plain","numpy"):
-            path = WORK/f"check-{abi}-{flavor}.json"
+            path = EVIDENCE/f"check-{abi}-{flavor}.json"
             check = json.loads(path.read_bytes())
             assert check["passed"] and check["sha256"][wheel.name] == digest(wheel.read_bytes())
             paths["evidence/"+path.name] = path
@@ -95,5 +145,12 @@ def build(source):
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source",type=Path,help="Clean patched CPython 3.10 source directory")
-    build(parser.parse_args().source.resolve())
+    parser.add_argument("--retest",action="store_true",help="Assemble the offline comparison kit")
+    parser.add_argument("source",nargs="?",type=Path,help="Clean patched CPython 3.10 source directory")
+    args=parser.parse_args()
+    if args.retest:
+        retest_kit()
+    elif args.source:
+        build(args.source.resolve())
+    else:
+        parser.error("Pass source or --retest")
