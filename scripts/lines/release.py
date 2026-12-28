@@ -31,20 +31,42 @@ def prepare(folder, repository, tag):
         requirements.append(
             f'dearpygui @ {base}/{quote(name)} ; python_version == "3.{minor}" --hash=sha256:{digest}'
         )
-    with ZipFile(folder / f"DearPyGui-{tag}-win64.zip", "w") as archive:
+    bundle = folder / f"DearPyGui-{tag}-win64.zip"
+    with ZipFile(bundle, "w") as archive:
         for wheel in wheels:
             archive.write(wheel, wheel.name)
         hashes = " ".join("--hash=sha256:" + line.split()[0] for line in checksums)
         archive.writestr("offline.txt", "--no-index\n--find-links .\n--require-hashes\n"
                          f"dearpygui=={VERSION} {hashes}\n")
-    (folder / "requirements.txt").write_text("\n".join(requirements) + "\n", encoding="ascii")
-    (folder / "SHA256SUMS").write_text("\n".join(checksums) + "\n", encoding="ascii")
+    # Check the offline distribution against the exact bytes verified above.
+    with ZipFile(bundle) as archive:
+        for wheel in wheels:
+            if archive.read(wheel.name) != wheel.read_bytes():
+                raise ValueError(f"Corrupt wheel inside {bundle.name}: {wheel.name}")
+    online = folder / "requirements.txt"
+    online.write_text("\n".join(requirements) + "\n", encoding="ascii", newline="\n")
+    for path in (online, bundle):
+        checksums.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
+    (folder / "SHA256SUMS").write_text("\n".join(checksums) + "\n", encoding="ascii", newline="\n")
+    previous = f"https://github.com/{repository}/releases/download/v2.3.1-lines.3"
+    docs = f"https://github.com/{repository}/blob/{tag}/docs/plots/README.md"
     (folder / "notes.md").write_text(
-        f"Dear PyGui {VERSION} with line styles (API 1). Windows x64, standard CPython 3.10-3.14. "
-        "Use a fresh virtual environment. Requires Visual C++ Runtime x64 and Direct3D 11.\n\n"
+        f"**Dear PyGui {VERSION} — preview for Windows x64**\n\n"
+        "Adds plot snapshots and coordinate conversion, linked axes, aligned plots, "
+        "native streaming buffers, legend and tool events, selection, custom scales, "
+        "series options, palettes and input presets. Fixes a crash on first binding "
+        "seen in an early development build.\n\n"
+        "The plot API level remains **0** during validation. The line style API is **1**. "
+        "Check individual preview commands with `hasattr`. Performance on two computers, "
+        "hour-long operation, visible multi-DPI comparisons and other backends remain unverified. "
+        "Short runs on an occluded desktop exceeded the 33.3 ms update-frame target in some cases.\n\n"
+        "Use a fresh virtual environment with standard CPython 3.10–3.14, "
+        "Visual C++ Runtime x64 and Direct3D 11.\n\n"
         f"```powershell\npython -m pip install -r {base}/requirements.txt\n"
-        "python -c \"import dearpygui.dearpygui as d; print(d.get_line_style_api_version())\"\n```\n"
-        "\nOffline: extract the win64 ZIP and run `python -m pip install -r offline.txt` in that folder.\n",
+        "python -c \"import dearpygui.dearpygui as d; print(d.get_plot_api_version(), d.get_line_style_api_version())\"\n```\n"
+        "\nFor offline installation, extract the win64 ZIP and run `python -m pip install -r offline.txt` there. "
+        "SHA256SUMS covers the five wheels, requirements file and ZIP.\n\n"
+        f"[API guide and example]({docs}) · [Previous stable installer]({previous}/requirements.txt)\n",
         encoding="utf-8")
 
 

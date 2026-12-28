@@ -1,3 +1,11 @@
+## Dear PyGui Plots preview for Windows x64
+
+[2.3.1+plots.1rc1](https://github.com/TDNiki/DearPyGui/releases/tag/v2.3.1-plots.1rc1)
+adds linked axes, frame snapshots, streaming buffers, plot events and custom scales.
+The [guide](docs/plots/README.md) includes installation, command examples, tests and rollback.
+The plot API level is **0** while acceptance testing continues. Use
+`hasattr` for preview features. The stable line style API remains at **1**.
+
 ## Dear PyGui Lines for Windows x64
 
 This fork adds line styles to Dear PyGui. Use a fresh virtual environment with
@@ -16,9 +24,7 @@ The check prints `1`. For offline use, extract the win64 ZIP and run
 The upstream installation instructions below install the standard PyPI package.
 
 Maintainers can run **Dear PyGui Lines** manually to build and test without publishing.
-Pushing a tag such as `v2.3.1-lines.3` publishes only after all five checks pass.
-Keep the tag in sync with `VERSION` in `scripts/lines/build.py` and
-`testing/lines/check_wheel.py`, and update the links above for each release.
+Plot preview tags are outside its automatic Lines publishing trigger.
 
 <h1 align="center">
   <br>
