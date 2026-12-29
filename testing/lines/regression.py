@@ -1,6 +1,6 @@
 """Exercise the stock DPG demo and a mixed plot without interactive input."""
-import dearpygui.dearpygui as d
-import dearpygui.demo as stock
+import dpgs.dpgs as d
+import dpgs.demo as stock
 from test_api import style
 
 d.create_context()

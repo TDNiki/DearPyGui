@@ -3,6 +3,11 @@ _plot = internal_dpg._plot
 _Tag = Union[int, str]
 
 
+def get_plot_capabilities() -> dict[str, bool]:
+    """Get feature flags for this build, even without an active GUI context."""
+    return internal_dpg.get_plot_capabilities()
+
+
 def get_plot_api_version() -> int:
     """Return the supported complete plot API level. Available before create_context."""
     return internal_dpg.get_plot_api_version()
@@ -128,8 +133,9 @@ def _plot_creation(cmd, fields):
 def get_line_style_api_version() -> int:
     return internal_dpg.get_line_style_api_version()
 
-def get_line_style_status(item: Union[int, str]) -> dict:
-    return internal_dpg.get_line_style_status(item)
+def get_line_style_status(item: Union[int, str], *, include_phase: bool = False) -> dict:
+    """Inspect the backend, optionally including the last completed frame and its runs."""
+    return internal_dpg.get_line_style_status(item, include_phase=include_phase)
 
 def retry_line_style_renderer() -> None:
     internal_dpg.retry_line_style_renderer()

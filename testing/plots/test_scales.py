@@ -6,7 +6,7 @@ import math
 import threading
 import unittest
 
-import dearpygui.dearpygui as d
+import dpgs.dpgs as d
 
 
 class Scales(unittest.TestCase):

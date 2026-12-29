@@ -3,7 +3,7 @@
 import math
 import unittest
 
-import dearpygui.dearpygui as d
+import dpgs.dpgs as d
 
 
 def style(**changes):

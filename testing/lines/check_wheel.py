@@ -12,20 +12,23 @@ import tempfile
 
 
 SCRIPT = Path(__file__).resolve()
-VERSION = "2.3.1+plots.1rc1"
+VERSION = (SCRIPT.parents[2] / "scripts/lines/dpgs-version.txt").read_text("ascii").strip()
 KINDS = ("solid", "dashed", "dotted", "dash_dot", "dash_dot_dot")
 
 
 def smoke(window, numpy):
     """Run only under the isolated interpreter."""
     from importlib.metadata import version
-    import dearpygui.dearpygui as d
-    import dearpygui._dearpygui as native
+    import dpgs as d
+    import dpgs._dearpygui as native
 
     for module in (d, native):
         if not Path(module.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
             raise RuntimeError(f"Imported outside the venv: {module.__file__}")
-    result = dict(version=version("dearpygui"), api=d.get_line_style_api_version())
+    result = dict(version=version("dpgs"), api=d.get_line_style_api_version(),
+                  file_drop_api=d.get_file_drop_api_version())
+    if result["file_drop_api"] != 0:
+        raise RuntimeError("Unexpected file drop preview API version")
     if result["version"] != VERSION or result["api"] != 1:
         raise RuntimeError(f"Unexpected installation: {result}")
     import inspect
@@ -120,14 +123,15 @@ def main():
         if args.numpy:
             wheels.append(args.numpy.resolve())
         report["sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in wheels}
-        if not wheels[0].name.lower().startswith(f"dearpygui-{VERSION}-") or not all(
+        if not wheels[0].name.lower().startswith(f"dpgs-{VERSION}-") or not all(
                 p.name.lower().endswith("-win_amd64.whl") for p in wheels):
-            raise ValueError(f"Expected dearpygui {VERSION} and win_amd64 wheels")
+            raise ValueError(f"Expected dpgs {VERSION} and win_amd64 wheels")
         with tempfile.TemporaryDirectory(prefix="dpg-wheel-") as tmp:
             folder = Path(tmp)
             python = install(folder, wheels)
             tests = run(folder, python, SCRIPT.with_name("test_api.py"), "-v")
             report["test_api"] = tests.stderr.strip()
+            run(folder, python, SCRIPT.parents[1] / "dnd/test_config.py")
             probe = run(folder, python, SCRIPT, "--probe", str(args.window), str(bool(args.numpy)))
             report.update(json.loads(probe.stdout))
         report["passed"] = True

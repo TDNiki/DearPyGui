@@ -84,14 +84,18 @@ static bool resize(int w,int h) {
     gpu.width=w;gpu.height=h;
     return true;
 }
+float windowDpi() {
+    auto viewport=static_cast<mvViewportData*>(GContext->viewport->platformSpecifics);
+    if(!viewport || !viewport->handle) return 1;
+    float scale=ImGui_ImplWin32_GetDpiScaleForHwnd(viewport->handle);
+    return scale>0 && std::isfinite(scale)?scale:1;
+}
 const char* prepare(float& dpi) {
     auto g=static_cast<mvGraphics_D3D11*>(GContext->graphics.backendSpecifics);
     if(!g || !g->device || !g->deviceContext || g->device->GetFeatureLevel()<D3D_FEATURE_LEVEL_11_0)
         return "unsupported_backend";
     if(FAILED(g->device->GetDeviceRemovedReason())) return "device_lost";
-    auto viewport=static_cast<mvViewportData*>(GContext->viewport->platformSpecifics);
-    dpi=ImGui_ImplWin32_GetDpiScaleForHwnd(viewport->handle);
-    if(!(dpi>0)) dpi=1;
+    dpi=frameDpi();
     if(gpu.device!=g->device) {
         reset();
         gpu.device=g->device;gpu.ctx=g->deviceContext;

@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-import dearpygui.dearpygui as d
+import dpgs.dpgs as d
 
 STYLE = dict(kind="dashed", width=2, phase=0, cap="butt", antialias=False, protect_peaks=False)
 

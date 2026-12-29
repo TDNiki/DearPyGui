@@ -1,0 +1,109 @@
+--- a/dearpygui/_header.py
++++ b/dearpygui/_header.py
+@@ -3,10 +3,10 @@
+ import warnings
+ import functools
+ import inspect
+-import dearpygui._dearpygui as internal_dpg
+-from dearpygui._dearpygui import mvBuffer
+-from dearpygui._dearpygui import mvVec4
+-from dearpygui._dearpygui import mvMat4
++import dpgs._dearpygui as internal_dpg
++from dpgs._dearpygui import mvBuffer
++from dpgs._dearpygui import mvVec4
++from dpgs._dearpygui import mvMat4
+ 
+ ########################################################################################################################
+ # User API Index
+--- a/dearpygui/demo.py
++++ b/dearpygui/demo.py
+@@ -1,4 +1,4 @@
+-import dearpygui.dearpygui as dpg
++import dpgs.dpgs as dpg
+ import math
+ from math import sin, cos, log10
+ import random
+@@ -3385,7 +3385,7 @@
+ 
+ 
+ if __name__ == '__main__':
+-    import dearpygui.dearpygui as dpg
++    import dpgs.dpgs as dpg
+ 
+     dpg.create_context()
+     dpg.create_viewport(title='Custom Title', width=600, height=600)
+--- a/dearpygui/experimental.py
++++ b/dearpygui/experimental.py
+@@ -2,8 +2,8 @@
+ # Dear PyGui User Interface - Experimental
+ ##########################################################
+ 
+-import dearpygui.dearpygui as dpg
+-import dearpygui._dearpygui as internal_dpg
++import dpgs.dpgs as dpg
++import dpgs._dearpygui as internal_dpg
+ 
+ def test_function():
+ 	print("test function ran")
+--- a/src/mvPyUtils.cpp
++++ b/src/mvPyUtils.cpp
+@@ -2261,7 +2261,7 @@
+     stub.open(directory + "/_dearpygui.pyi");
+ 
+     stub << "from typing import List, Any, Callable, Union, Tuple\n";
+-    stub << "from dearpygui._dearpygui import *\nimport dearpygui._dearpygui as internal_dpg\n\n";
++    stub << "from dpgs._dearpygui import *\nimport dpgs._dearpygui as internal_dpg\n\n";
+     stub << "##########################################################\n";
+     stub << "# This file is generated automatically by mvPythonParser #\n";
+     stub << "##########################################################\n\n";
+--- a/src/mvDebugWindow.cpp
++++ b/src/mvDebugWindow.cpp
+@@ -57,7 +57,7 @@
+         ImGui::PopItemWidth();
+         if (ImGui::Button("Run##debug"))
+         {
+-            std::string command = "from dearpygui.dearpygui import *\nfrom dearpygui.demo import *\n" + commandstring;
++            std::string command = "from dpgs.dpgs import *\nfrom dpgs.demo import *\n" + commandstring;
+             mvSubmitCallback([=]() {
+                 PyRun_SimpleString(command.c_str());
+                 });
+--- a/src/dearpygui.cpp
++++ b/src/dearpygui.cpp
+@@ -815,7 +815,7 @@
+ 	for (auto& item : constants)
+ 		PyModule_AddIntConstant(m, item.first.c_str(), item.second);
+ 
+-	auto MarvelError = PyErr_NewException("dearpygui.error", NULL, NULL);
++	auto MarvelError = PyErr_NewException("dpgs.error", NULL, NULL);
+ 	Py_XINCREF(MarvelError);
+ 	if (PyModule_AddObject(m, "error", MarvelError) < 0) {
+ 		Py_XDECREF(MarvelError);
+--- a/src/mvCustomTypes.h
++++ b/src/mvCustomTypes.h
+@@ -67,7 +67,7 @@
+ 
+ static PyTypeObject PymvBufferType = {
+         PyVarObject_HEAD_INIT(NULL, 0)
+-        "_dearpygui.mvBuffer",         /* tp_name */
++        "dpgs._dearpygui.mvBuffer",         /* tp_name */
+         sizeof(PymvBuffer),            /* tp_basicsize */
+         0,                             /* tp_itemsize */
+         (destructor)PymvBuffer_dealloc,/* tp_dealloc */
+@@ -195,7 +195,7 @@
+ 
+ static PyTypeObject PymvVec4Type = {
+         PyVarObject_HEAD_INIT(NULL, 0)
+-        "_dearpygui.mvVec4",           /* tp_name */
++        "dpgs._dearpygui.mvVec4",           /* tp_name */
+         sizeof(PymvVec4),              /* tp_basicsize */
+         0,                             /* tp_itemsize */
+         (destructor)PymvVec4_dealloc,  /* tp_dealloc */
+@@ -323,7 +323,7 @@
+ 
+ static PyTypeObject PymvMat4Type = {
+         PyVarObject_HEAD_INIT(NULL, 0)
+-        "_dearpygui.mvMat4",           /* tp_name */
++        "dpgs._dearpygui.mvMat4",           /* tp_name */
+         sizeof(PymvMat4),              /* tp_basicsize */
+         0,                             /* tp_itemsize */
+         (destructor)PymvMat4_dealloc,  /* tp_dealloc */

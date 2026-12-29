@@ -20,16 +20,23 @@ from pathlib import Path
 # faulthandler instead of blocking an unattended run on a Windows modal dialog.
 if sys.platform == 'win32':
     ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
-import dearpygui.dearpygui as d
-import dearpygui._dearpygui as native
+import dpgs
+import dpgs.dpgs as d
+import dpgs.demo
+import dpgs.experimental
+import dpgs.type_info
+assert dpgs.create_context is d.create_context
+assert dpgs.demo.dpg is d and dpgs.experimental.dpg is d
+assert "dearpygui" not in sys.modules
+import dpgs._dearpygui as native
 wheel, version, numpy, *suites = sys.argv[1:]
-assert importlib.metadata.version("dearpygui")==version
+assert importlib.metadata.version("dpgs")==version
 assert d.get_line_style_api_version()==1 and d.get_plot_api_version()==0
 with zipfile.ZipFile(wheel) as package:
-    for module in (native, d):
+    for module in (native, d, dpgs, dpgs.demo, dpgs.experimental, dpgs.type_info):
         path=Path(module.__file__).resolve()
         assert path.is_relative_to(Path(sys.prefix).resolve()), str(path)
-        assert path.read_bytes()==package.read("dearpygui/"+path.name)
+        assert path.read_bytes()==package.read("dpgs/"+path.name)
         print(path, hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
 if numpy=="yes":
     import numpy as np
@@ -75,6 +82,7 @@ def main():
     parser.add_argument("wheel", type=Path)
     parser.add_argument("--full", action="store_true", help="Run viewport and input tests on a desktop")
     parser.add_argument("--numpy", type=Path)
+    parser.add_argument("--rollback", type=Path, help="Reinstall the local rc3 wheel after testing")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     wheel = args.wheel.resolve()
@@ -82,18 +90,19 @@ def main():
     if wheel.with_suffix(".whl.sha256").read_text().split() != [digest, wheel.name]:
         raise ValueError("Invalid wheel checksum")
     with zipfile.ZipFile(wheel) as package:
-        rev = package.read(f"dearpygui-{VERSION}.dist-info/revision.txt").decode()
-        for directory in ("src/plots", "src/lines"):
+        rev = package.read(f"dpgs-{VERSION}.dist-info/revision.txt").decode()
+        for directory in ("src/plots", "src/lines", "src/dnd"):
             for path in (ROOT / directory).iterdir():
                 if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() not in rev:
                     raise ValueError(f"Stale source file in wheel manifest: {path.name}")
-        for path in ("integration.patch", "plot.patch", "generate.py"):
+        for path in ("integration.patch", "plot.patch", "dpgs.patch", "dnd.patch", "viewport.patch", "generate.py"):
             if hashlib.sha256((ROOT / "scripts/lines" / path).read_bytes()).hexdigest() not in rev:
                 raise ValueError(f"Stale build input: {path}")
-    suites = [ROOT / "testing/lines/test_api.py", HERE / "test_stream.py"]
+    suites = [ROOT / "testing/lines/test_api.py", HERE / "test_stream.py", HERE / "test_tail.py",
+              HERE / "test_phase_api.py", ROOT / "testing/dnd/test_config.py"]
     if args.full:
         suites.extend([HERE / name for name in ("test_frame.py", "test_scales.py", "test_events.py",
-                                              "test_stream_renderer.py", "test_compare.py")])
+                                              "test_stream_renderer.py", "test_phase_renderer.py", "test_compare.py")])
         suites.append(ROOT / "testing/lines/test_renderer.py")
     report = dict(wheel=wheel.name, sha256=digest, full=args.full, numpy=bool(args.numpy),
                   python=sys.version, passed=False)
@@ -101,11 +110,34 @@ def main():
         tmp = Path(temp)
         selected = [wheel] + ([args.numpy.resolve()] if args.numpy else [])
         python = install(tmp, selected)
-        cmd = [python, "-I", "-B", "-X", "faulthandler", "-u", "-c", PROBE, wheel, VERSION,
+        # -I ignores PYTHONUTF8. Keep non-ASCII installation paths intact in the report.
+        cmd = [python, "-I", "-B", "-X", "utf8", "-X", "faulthandler", "-u", "-c", PROBE, wheel, VERSION,
                "yes" if args.numpy else "no", *suites]
         result = subprocess.run(cmd, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=480, text=True, errors="replace")
+                                timeout=480, encoding="utf-8", errors="replace")
         report.update(passed=result.returncode == 0, returncode=result.returncode, log=result.stdout)
+        if args.rollback and report["passed"]:
+            previous = args.rollback.resolve()
+            checksum = hashlib.sha256(previous.read_bytes()).hexdigest()
+            if previous.with_suffix(".whl.sha256").read_text().split() != [checksum, previous.name]:
+                raise ValueError("Invalid rollback checksum")
+            subprocess.run([sys.executable, "-I", "-m", "pip", "--python", python,
+                            "--disable-pip-version-check", "--no-input", "install", "--no-index",
+                            "--no-deps", "--no-cache-dir", previous], check=True, cwd=tmp)
+            rollback = subprocess.run([python, "-I", "-B", "-X", "utf8", "-c", """
+import dpgs as d, dpgs.dpgs as inner, inspect
+assert d.__version__ == '2.3.1.1rc3' and not hasattr(d, 'get_plot_capabilities')
+assert 'replace_tail' not in inspect.signature(inner.append_series_data).parameters
+d.create_context()
+try:
+    b = d.add_series_buffer(2)
+    d.append_series_data(b, [[1], [2]])
+    assert d.read_series_data(b) == [[1], [2]]
+finally:
+    d.destroy_context()
+print(d.__version__, inner.__file__)
+"""], check=True, capture_output=True, encoding="utf-8", cwd=tmp)
+            report.update(rollback=rollback.stdout.strip(), previous_sha256=checksum)
     if args.output:
         args.output.parent.mkdir(exist_ok=True, parents=True)
         args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")

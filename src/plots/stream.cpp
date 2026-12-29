@@ -25,6 +25,11 @@ using Index = unsigned long long;
 using Clock = std::chrono::steady_clock;
 using Matrix = std::vector<std::vector<double>>;
 constexpr Index maxIndex = (std::numeric_limits<Index>::max)();
+// The start of a replacement is next - 1, so a one-for-one replacement is
+// legal even at the last representable next_index. Never form next + count first.
+constexpr bool fits(Index start, Index count) { return count <= maxIndex - start; }
+static_assert(fits(maxIndex - 1, 1) && !fits(maxIndex - 1, 2));
+static_assert(fits(maxIndex, 0) && !fits(maxIndex, 1));
 Index nowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         Clock::now().time_since_epoch()).count();
@@ -107,7 +112,7 @@ struct Grid {
     bool enabled() const { return step != 0; }
     double at(Index i) const { return start + double(i) * step; }
     void validate(Index next, Index count) const {
-        if (count > maxIndex - next) fail(PyExc_ValueError, "Absolute index overflow");
+        if (!fits(next, count)) fail(PyExc_ValueError, "Absolute index overflow");
         if (!enabled()) return;
         double previous = next ? at(next - 1) : start;
         for (Index i = next; i < next + count; ++i) {
@@ -125,6 +130,10 @@ struct Ring {
     const size_t capacity, channels;
     const Grid grid;
     std::array<std::unique_ptr<double[]>, 5> data;
+    // Only explicit XY allows rewriting a logical index. One stamp per
+    // physical slot lets each consumer compare with its own last drawn frame.
+    // Slots outside [first(), next) are never read.
+    std::unique_ptr<Index[]> writes;
     size_t size = 0;
     Index next = 0, revision = 0;
     mvUUID id = 0;
@@ -134,6 +143,7 @@ struct Ring {
             throw std::bad_alloc();
         for (size_t j = grid.enabled(); j < channels; ++j)
             data[j].reset(new double[capacity]);
+        if (channels == 2 && !grid.enabled()) writes.reset(new Index[capacity]);
     }
     Index first() const { return next - size; }
     double sample(size_t c, size_t i) const {
@@ -153,6 +163,11 @@ struct Binding {
     Index accepted = 0, wait = 0, bytes = 0;
     Index uploaded = 0, vertices = 0;
     double geometryMs = 0., uploadMs = 0.;
+    Lines::Trace trace() const {
+        const auto& r = *ring;
+        return {r.data[0].get(), r.data[cols[1]].get(), r.capacity, r.size, r.first(),
+                r.revision, generation, cols[1], r.grid.start, r.grid.step, r.writes.get()};
+    }
 };
 std::unordered_map<mvAppItem*, std::shared_ptr<Ring>> buffers;
 std::unordered_map<mvAppItem*, Binding> bindings;
@@ -262,38 +277,64 @@ struct Batch {
     }
 };
 
-PyObject* append(PyObject* tag, PyObject* columns, PyObject* requested, Index epoch) {
+PyObject* append(PyObject* tag, PyObject* columns, PyObject* requested, PyObject* tail, Index epoch) {
     const Index start = nowNs();
+    const Index replace = integer(tail, "replace_tail must be the integer 0 or 1");
+    if (replace > 1) fail(PyExc_ValueError, "replace_tail must be 0 or 1");
+    const Index expected = requested == Py_None ? 0 : integer(requested, "Invalid expected_revision");
     std::shared_ptr<Ring> ring;
-    Index next;
+    Index next, initialRevision;
     {
         RegistryLock lock(epoch);
         ring = ringFor(tag);
+        if (replace && !ring->writes)
+            fail(PyExc_ValueError, "Replacing a tail requires exactly two explicit X and Y channels");
+        initialRevision = ring->revision;
         next = ring->next;
     }
     Index wait = nowNs() - start;
-    const Index expected = requested == Py_None ? 0 : integer(requested, "Invalid expected_revision");
     Batch batch;
     batch.prepare(*ring, columns);
-    ring->grid.validate(next, batch.written);
+    if (!replace) ring->grid.validate(next, batch.written);
+    // Allocating a tracked Python container can run cyclic GC and user
+    // finalizers. Do that before the last revision check, outside the lock.
+    mvPyObject result(PyDict_New());
+    if (!result.isOk()) return nullptr;
     const auto before = nowNs();
     RegistryLock lock(epoch);
     wait += nowNs() - before;
+    if (PyUnicode_Check(tag)) {
+        const char* name = PyUnicode_AsUTF8(tag);
+        if (!name) return nullptr;
+        if (GetIdFromAlias(*GContext->itemRegistry, name) != ring->id)
+            fail(PyExc_RuntimeError, "Buffer alias changed during append");
+    }
     auto current = buffers.find(GetItem(*GContext->itemRegistry, ring->id));
     if (current == buffers.end() || current->second != ring)
         fail(PyExc_RuntimeError, "Buffer replaced or deleted during append");
-    if (requested != Py_None && expected != ring->revision)
+    if ((requested != Py_None && expected != ring->revision) ||
+        (replace && initialRevision != ring->revision))
         fail(PyExc_RuntimeError, "Series buffer revision conflict");
-    if (ring->next != next) ring->grid.validate(ring->next, batch.written);
-    const size_t size = (std::min)(ring->capacity, ring->size + batch.written);
+    if (replace && (!ring->size || !batch.written))
+        fail(PyExc_ValueError, "Replacing a tail requires nonempty history and a nonempty batch");
+    const Index writeStart = ring->next - replace;
+    if (replace || ring->next != next) ring->grid.validate(writeStart, batch.written);
+    const size_t total = ring->size - size_t(replace) + batch.written;
+    const size_t size = (std::min)(ring->capacity, total);
     const Index revision = ring->revision + (batch.written ? 1 : 0);
     if (revision < ring->revision) fail(PyExc_RuntimeError, "Revision overflow");
-    // All allocations, including the return value, precede the commit.
-    auto result = Py_BuildValue("{s:K,s:K,s:K,s:K}",
-        "written", Index(batch.written), "dropped", Index(ring->size + batch.written - size),
-        "size", Index(size), "revision", revision);
-    if (!result || !batch.written) return result;
-    Index end = ring->next + batch.written;
+    // Only plain scalar fields remain. A failed allocation leaves all
+    // columns, write stamps and publication counters untouched.
+    auto field = [&](const char* key, Index value) {
+        mvPyObject number(PyLong_FromUnsignedLongLong(value));
+        if (!number.isOk() || PyDict_SetItemString(result, key, number) < 0) throw Failure{};
+    };
+    field("written", batch.written);
+    field("dropped", total - size);
+    field("size", size);
+    field("revision", revision);
+    if (!batch.written) return Py_NewRef(static_cast<PyObject*>(result));
+    Index end = writeStart + batch.written;
     size_t keep = batch.data.front().size();
     size_t head = (end - keep) % ring->capacity;
     size_t first = (std::min)(keep, ring->capacity - head);
@@ -303,13 +344,17 @@ PyObject* append(PyObject* tag, PyObject* columns, PyObject* requested, Index ep
         std::copy_n(src, first, dst + head);
         std::copy_n(src + first, keep - first, dst);
     }
+    if (ring->writes) {
+        std::fill_n(ring->writes.get() + head, first, revision);
+        std::fill_n(ring->writes.get(), keep - first, revision);
+    }
     ring->next = end;
     ring->size = size;
     ring->revision = revision;
     ring->bytes = batch.bytes;
     ring->wait = wait;
     ring->accepted = nowNs();
-    return result;
+    return Py_NewRef(static_cast<PyObject*>(result));
 }
 
 template<class Read>
@@ -407,15 +452,17 @@ size_t seriesColumns(mvAppItem* item) {
 Matrix& values(mvAppItem* item) {
     return **static_cast<std::shared_ptr<Matrix>*>(item->getValue());
 }
-void invalidate(mvAppItem* item) {
+void transitionLine(mvAppItem* item, const char* event, const Lines::Trace* trace = nullptr) {
     if (item->type == mvAppItemType::mvLineSeries) {
         auto& state = static_cast<mvLineSeries*>(item)->configData.line;
-        state.cache.reset();
+        Lines::transition(state, event, trace);
         ++state.revision;
     }
 }
 
-PyObject* bind(mvAppItem* item, std::shared_ptr<Ring> ring, PyObject* channels) {
+PyObject* bind(mvAppItem* item, std::shared_ptr<Ring> ring, PyObject* channels, PyObject* continuation) {
+    if (!PyBool_Check(continuation)) fail(PyExc_TypeError, "continue_signal must be bool");
+    const bool carry = continuation == Py_True;
     Binding b;
     b.count = seriesColumns(item);
     if (item->config.source || stream_bound(item))
@@ -423,8 +470,18 @@ PyObject* bind(mvAppItem* item, std::shared_ptr<Ring> ring, PyObject* channels) 
     for (auto& entry : GContext->itemRegistry->allItems)
         if (entry.second && entry.second->config.source == item->uuid)
             fail(PyExc_ValueError, "A source of another series cannot be bound");
-    for (const auto& column : values(item))
-        if (!column.empty()) fail(PyExc_ValueError, "Clear static data before binding");
+    auto& data = values(item);
+    if (carry) {
+        if (item->type != mvAppItemType::mvLineSeries || !ring->size)
+            fail(PyExc_ValueError, "Continuing a signal requires a line and a nonempty buffer");
+        const auto& state = static_cast<mvLineSeries*>(item)->configData.line;
+        if (!state.perRun || !state.style || data.size() < 2 || data[0].empty() ||
+            data[0].size() != data[1].size())
+            fail(PyExc_ValueError, "Continue a styled per_run line with nonempty static XY data");
+    } else {
+        for (const auto& column : data)
+            if (!column.empty()) fail(PyExc_ValueError, "Clear static data before binding");
+    }
     if (channels != Py_None) {
         if (!sequence(channels)) fail(PyExc_TypeError, "Use a list or tuple of channel indices");
         if (size_t(PySequence_Fast_GET_SIZE(channels)) != b.count)
@@ -435,13 +492,21 @@ PyObject* bind(mvAppItem* item, std::shared_ptr<Ring> ring, PyObject* channels) 
     for (size_t c = 0; c < b.count; ++c)
         if (b.cols[c] >= ring->channels || (!c && b.cols[c]) || (c && !b.cols[c]))
             fail(PyExc_ValueError, "Use channel 0 for X followed by existing Y channels");
+    // Reserve all storage before discarding the static data or its phase.
+    // A deleted buffer must expose an empty value, never the pre-bind series.
+    Matrix empty;
+    if (carry || data.size() < 5) empty.resize(5);
     b.ring = std::move(ring);
-    b.generation = ++nextBinding;
-    // Keep a valid empty static fallback even if the caller used set_value([]).
-    if (values(item).size() < 5) values(item).resize(5);
-    exposed[item] = b.count;
-    bindings.emplace(item, std::move(b));
-    invalidate(item);
+    auto bound = bindings.emplace(item, std::move(b)).first;
+    try {
+        exposed.insert_or_assign(item, bound->second.count);
+    } catch (...) {
+        bindings.erase(bound);
+        throw;
+    }
+    bound->second.generation = ++nextBinding;
+    transitionLine(item, carry ? "bind" : "source_changed");
+    if (!empty.empty()) data.swap(empty);
     Py_RETURN_NONE;
 }
 
@@ -458,10 +523,17 @@ PyObject* unbind(mvAppItem* item, PyObject* keep) {
                 output[c].push_back(b.ring->sample(b.cols[c], i));
         }
     }
+    if (keep == Py_True && item->type == mvAppItemType::mvLineSeries) {
+        // Capture the current logical-to-physical mapping while the ring is
+        // still bound, including any writes since the last rendered frame.
+        const auto trace = b.trace();
+        transitionLine(item, "unbind", &trace);
+    } else {
+        transitionLine(item, "source_changed");
+    }
     if (item->type == mvAppItemType::mvShadeSeries)
         static_cast<mvShadeSeries*>(item)->configData.explicitY2 = !output[2].empty();
     values(item).swap(output);
-    invalidate(item);
     bindings.erase(it);
     Py_RETURN_NONE;
 }
@@ -470,13 +542,14 @@ PyObject* dispatch(std::string_view op, PyObject* args) {
     const Index epoch = contextGeneration;
     checkContext(epoch);
     const int expected = op == "add" ? 6 :
-        op == "append" || op == "read" || op == "bind" || op == "uniform" ? 3 :
+        op == "append" || op == "bind" ? 4 :
+        op == "read" || op == "uniform" ? 3 :
         op == "unbind" ? 2 :
         op == "info" || op == "clear" || op == "pair" || op == "stats" || op == "accepted" ? 1 : 0;
     if (!expected || !PyTuple_Check(args) || PyTuple_GET_SIZE(args) != expected)
         fail(PyExc_TypeError, "Invalid stream operation or argument count");
     auto arg = [&](int i) { return PyTuple_GET_ITEM(args, i); };
-    if (op == "append") return append(arg(0), arg(1), arg(2), epoch);
+    if (op == "append") return append(arg(0), arg(1), arg(2), arg(3), epoch);
     if (op == "add") return addBuffer(args, epoch);
     if (op == "uniform") {
         Grid grid(arg(1), arg(2));
@@ -492,7 +565,7 @@ PyObject* dispatch(std::string_view op, PyObject* args) {
         });
     }
     RegistryLock lock(epoch);
-    if (op == "bind") return bind(resolve(arg(0)), ringFor(arg(1)), arg(2));
+    if (op == "bind") return bind(resolve(arg(0)), ringFor(arg(1)), arg(2), arg(3));
     if (op == "unbind") return unbind(resolve(arg(0)), arg(1));
     if (op == "pair") {
         auto item = resolve(arg(0));
@@ -539,7 +612,7 @@ PyObject* dispatch(std::string_view op, PyObject* args) {
         r->accepted = nowNs();
         for (auto& entry : bindings) if (entry.second.ring == r) {
             entry.second.generation = ++nextBinding;
-            invalidate(entry.first);
+            transitionLine(entry.first, "cleared");
         }
     }
     Py_RETURN_NONE;
@@ -587,6 +660,13 @@ PyObject* stream(const char* operation, PyObject* args) {
 
 bool stream_bound(mvAppItem* item) {
     return bindings.find(item) != bindings.end();
+}
+
+bool stream_revision(mvAppItem* item, unsigned long long& revision) {
+    auto it = bindings.find(item);
+    if (it == bindings.end()) return false;
+    revision = it->second.ring->revision;
+    return true;
 }
 
 bool stream_validate(mvAppItem* item, PyObject* kwargs) {
@@ -660,7 +740,7 @@ void stream_deleted(mvAppItem* item) {
     for (auto i = bindings.begin(); i != bindings.end();) {
         if (i->second.ring == it->second) {
             // Static storage has remained empty throughout the binding.
-            invalidate(i->first);
+            transitionLine(i->first, "source_changed");
             i = bindings.erase(i);
         } else ++i;
     }
@@ -689,8 +769,7 @@ bool stream_plot(mvAppItem& item) {
     case mvAppItemType::mvLineSeries: {
         const auto& c = static_cast<mvLineSeries&>(item).configData;
         if (c.line.style) {
-            Lines::Trace trace{r.data[0].get(), r.data[b.cols[1]].get(), r.capacity, r.size,
-                               r.first(), r.revision, b.generation, b.cols[1], r.grid.start, r.grid.step};
+            auto trace = b.trace();
             Lines::plot(label, c, &trace);
         } else ImPlot::PlotLineG(label, Getter::point, &first, n, c.flags);
         break;

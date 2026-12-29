@@ -67,6 +67,15 @@ static bool parse(PyObject* dict,Style& s) {
 bool prepare(mvLineSeriesConfig& c,PyObject* args,PyObject* kwargs) {
     auto get=[&](const char* k){return kwargs?PyDict_GetItemString(kwargs,k):nullptr;};
     auto next=c.line.style;
+    std::shared_ptr<void> sourceItem;
+    std::shared_ptr<Data> sourceValue;
+    bool perRun=c.line.perRun;
+    if(auto mode=get("phase_mode")) {
+        if(!PyUnicode_Check(mode)) return error(PyExc_TypeError,"phase_mode must be str");
+        perRun=PyUnicode_CompareWithASCIIString(mode,"per_run")==0;
+        if(!perRun && PyUnicode_CompareWithASCIIString(mode,"legacy")!=0)
+            return error(PyExc_ValueError,"phase_mode must be legacy or per_run");
+    }
     if(auto obj=get("line_style")) {
         next.reset();
         if(obj!=Py_None && !parse(obj,next.emplace())) return false;
@@ -90,6 +99,8 @@ bool prepare(mvLineSeriesConfig& c,PyObject* args,PyObject* kwargs) {
                 if(!source || DearPyGui::GetEntityValueType(source->type)!=DearPyGui::GetEntityValueType(mvAppItemType::mvLineSeries))
                     return error(PyExc_ValueError,"line_style.source must be a compatible series");
                 data=*static_cast<std::shared_ptr<Data>*>(source->getValue());
+                sourceItem=source->weak_from_this().lock();
+                sourceValue=data;
                 args=nullptr;
             }
         }
@@ -113,7 +124,19 @@ bool prepare(mvLineSeriesConfig& c,PyObject* args,PyObject* kwargs) {
         if(data->size()<2) data->resize(2);
         for(int i=0;i<2;++i) if(staged[i]) (*data)[i]=std::move(*staged[i]);
     }
+    if(sourceItem) {
+        if(!args && perRun && c.line.selectedSource.lock()!=sourceItem)
+            transition(c.line,"source_changed");
+        c.line.selectedSource=sourceItem;
+        // The upstream setter skips a repeated numeric tag. Its owner may
+        // have been deleted and recreated with that tag since the last call.
+        if(perRun) c.value=sourceValue;
+    }
+    if(!args && c.line.perRun!=perRun) transition(c.line,"phase_mode_changed");
+    if(!args && perRun && (next?next->kind:0)!=(c.line.style?c.line.style->kind:0))
+        transition(c.line,"pattern_changed");
     if(!next) {c.line.cache.reset();c.line.reason="unsupported_backend";}
+    c.line.perRun=perRun;
     c.line.style=next;
     c.line.native=!next || (next->kind==0 && !next->width && next->aa<0 && !next->round);
     if(args || get("x") || get("y") || get("source")) ++c.line.revision;
@@ -163,9 +186,13 @@ void setValue(mvLineSeriesConfig& c,PyObject* obj) {
         error(PyExc_ValueError,"line_style: x and y must have equal lengths");
         return;
     }
-    if(!PyErr_Occurred()) {*c.value=std::move(data);++c.line.revision;}
+    if(!PyErr_Occurred()) {
+        if(c.line.perRun && data[0].empty()) transition(c.line,"cleared");
+        *c.value=std::move(data);++c.line.revision;
+    }
 }
 void describe(const State& state, PyObject* out) {
+    PyDict_SetItemString(out,"phase_mode",mvPyObject(PyUnicode_FromString(state.perRun?"per_run":"legacy")));
     if(!state.style) {PyDict_SetItemString(out,"line_style",Py_None);return;}
     auto& s=*state.style;
     PyObject* obj=Py_BuildValue("{s:s,s:N,s:d,s:s,s:O,s:O}",

@@ -115,6 +115,7 @@ struct Axis {
     }
 };
 struct Snapshot {
+    float dpi=1;
     Axis axes[ImAxis_COUNT];
     ImRect rect,selection;
     ImVec2 mouse;
@@ -277,6 +278,7 @@ void capture(mvAppItem& item) {
     auto& s=back[item.uuid];
     Slots slots(item);
     s.rect=plot.PlotRect;
+    s.dpi=Lines::frameDpi();
     s.hovered=ImPlot::IsPlotHovered();
     s.mouse=ImGui::GetMousePos();
     s.selected=ImPlot::IsPlotSelected();
@@ -624,7 +626,8 @@ PyObject* frame_command(const char* operation, PyObject* args) {
             double c=y.convert(s->selection.Min.y,true), d=y.convert(s->selection.Max.y,true);
             selection=Py_BuildValue("(dddd)",std::min(a,b),std::min(c,d),std::max(a,b),std::max(c,d));
         }
-        return Py_BuildValue("{s:i,s:K,s:K,s:K,s:(dddd),s:(dd),s:(dd),s:O,s:O,s:O,s:N,s:N,s:N,s:N,s:N}",
+        return Py_BuildValue("{s:d,s:i,s:K,s:K,s:K,s:(dddd),s:(dd),s:(dd),s:O,s:O,s:O,s:N,s:N,s:N,s:N,s:N}",
+            "dpi_scale",double(s->dpi),
             "frame",published,"plot",item->uuid,"x_axis",x.id,"y_axis",y.id,
             "rect",r.Min.x,r.Min.y,r.Max.x,r.Max.y,"x_limits",x.lo,x.hi,"y_limits",y.lo,y.hi,
             "x_inverted",x.invert?Py_True:Py_False,"y_inverted",y.invert?Py_True:Py_False,

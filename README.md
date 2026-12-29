@@ -1,30 +1,66 @@
-## Dear PyGui Plots preview for Windows x64
+# dpgs
 
-[2.3.1+plots.1rc1](https://github.com/TDNiki/DearPyGui/releases/tag/v2.3.1-plots.1rc1)
-adds linked axes, frame snapshots, streaming buffers, plot events and custom scales.
-The [guide](docs/plots/README.md) includes installation, command examples, tests and rollback.
-The plot API level is **0** while acceptance testing continues. Use
-`hasattr` for preview features. The stable line style API remains at **1**.
+This Windows x64 fork of Dear PyGui adds line styles, linked axes, frame snapshots,
+streaming buffers, plot events and custom scales. New fork releases use the
+`dpgs` distribution and import. The upstream `dearpygui` package can stay installed.
 
-## Dear PyGui Lines for Windows x64
+The [scrolling line guide](docs/plots/PHASE.md) covers per-run dash tracking,
+atomic replacement of the last XY sample and completed-frame diagnostics.
+Run [phase_demo.py](testing/plots/phase_demo.py) to compare two Y scales and
+switch between arrays and a shared ring buffer.
 
-This fork adds line styles to Dear PyGui. Use a fresh virtual environment with
-standard 64-bit CPython 3.10 through 3.14, the Visual C++ x64 runtime and Direct3D 11.
-The [Lines release](https://github.com/TDNiki/DearPyGui/releases/tag/v2.3.1-lines.3)
-provides a pip requirements file with SHA-256 hashes for all five wheels.
+The [Windows file drop preview](docs/dnd/README.md) accepts files from Explorer
+on the viewport and six types of widget. The offline ZIP includes a demo for
+automatic and manual callback queues. The preview reports file drop API version 0.
+See [test instructions](testing/dnd/README.md) for the automated suite and the Explorer checklist.
+
+## Install dpgs 2.3.1.1rc4
+
+Use standard 64-bit CPython 3.10 through 3.14, the Visual C++ x64 runtime and Direct3D 11.
+Download the [Windows prerelease](https://github.com/TDNiki/DearPyGui/releases/tag/dpgs-v2.3.1.1rc4) or install it in PowerShell.
 
 ```powershell
-python -m venv .venv-lines
-.\.venv-lines\Scripts\python.exe -m pip install -r https://github.com/TDNiki/DearPyGui/releases/download/v2.3.1-lines.3/requirements.txt
-.\.venv-lines\Scripts\python.exe -c "import dearpygui.dearpygui as d; print(d.get_line_style_api_version())"
+python -m venv .venv-dpgs
+$py = ".\.venv-dpgs\Scripts\python.exe"
+& $py -m pip install -r https://github.com/TDNiki/DearPyGui/releases/download/dpgs-v2.3.1.1rc4/requirements.txt
+& $py -I -c "import dpgs as dpg; print(dpg.__version__, dpg.get_line_style_api_version())"
 ```
 
-The check prints `1`. For offline use, extract the win64 ZIP and run
-`python -m pip install -r offline.txt` from the extracted directory in your virtual environment.
-The upstream installation instructions below install the standard PyPI package.
+For the offline ZIP, extract it and run `python -m pip install -r offline.txt`
+from the extracted directory in an active virtual environment.
 
-Maintainers can run **Dear PyGui Lines** manually to build and test without publishing.
-Plot preview tags are outside its automatic Lines publishing trigger.
+```python
+import dpgs as dpg
+
+dpg.create_context()
+try:
+    with dpg.window(label="dpgs"):
+        dpg.add_text("Hello")
+    dpg.create_viewport(title="dpgs")
+    dpg.setup_dearpygui()
+    dpg.show_viewport()
+    dpg.start_dearpygui()
+finally:
+    dpg.destroy_context()
+```
+
+The explicit module import `import dpgs.dpgs as dpg` also works.
+The [guide](docs/plots/README.md) covers the [plot demo](testing/plots/demo.py),
+commands, verification and rollback. The preview plot API level remains **0**.
+Use `hasattr` to check individual commands. Line style API **1** remains available.
+
+## Release naming
+
+[scripts/lines/dpgs-version.txt](scripts/lines/dpgs-version.txt) sets the wheel version.
+The first three numbers track upstream. The fourth is the fork revision.
+Release candidates use tags such as `dpgs-v2.3.1.1rc4` and are marked as prereleases.
+
+## Earlier releases and upstream
+
+The archived [Plots preview](https://github.com/TDNiki/DearPyGui/releases/tag/v2.3.1-plots.1rc1)
+and [Lines release](https://github.com/TDNiki/DearPyGui/releases/tag/v2.3.1-lines.3)
+retain their original `import dearpygui.dearpygui as dpg`.
+The instructions below describe the upstream Dear PyGui project.
 
 <h1 align="center">
   <br>

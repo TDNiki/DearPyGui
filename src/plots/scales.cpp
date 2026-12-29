@@ -202,7 +202,7 @@ void set_pie_formatter(mvPieSeriesConfig& config, PyObject* fn) {
         error(PyExc_TypeError, "label_formatter must be callable or None");
         return;
     }
-    PyObject* module = PyImport_AddModule("dearpygui.dearpygui");
+    PyObject* module = PyImport_AddModule("dpgs.dpgs");
     if (!module)
         return;
     mvPyObject dispatch(PyObject_GetAttrString(module, "_plot_format_dispatch"));

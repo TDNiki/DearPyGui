@@ -21,16 +21,17 @@ def retest_kit():
     files={}
     for pattern in ("LICENSE","Run_Full_Tests.bat","Run_Render_Retest.bat","testing/lines/*.py",
                     "testing/lines/geometry_test.cpp","src/lines/geometry.h",
-                    "docs/lines/RUN_TESTS.md"):
+                    "docs/lines/RUN_TESTS.md","scripts/lines/dpgs-version.txt"):
         for path in ROOT.glob(pattern):
             files[path.relative_to(ROOT).as_posix()]=path
     files["source/testing/simple_tests.py"]=WORK/"baseline/testing/simple_tests.py"
     for abi in ("310","313"):
         name=f"numpy-2.2.6-cp{abi}-cp{abi}-win_amd64.whl"
         files["deps/"+name]=WORK/"deps"/name
-    for folder,version,abi in (("lines",VERSION,"310"),("lines",VERSION,"313"),
+    for folder,version,abi in (("dpgs",VERSION,"310"),("dpgs",VERSION,"313"),
                                ("lines","2.3.1+lines.2","310"),("baseline","2.3.1","310")):
-        path=ROOT/"dist"/folder/f"dearpygui-{version}-cp{abi}-cp{abi}-win_amd64.whl"
+        package="dpgs" if folder=="dpgs" else "dearpygui"
+        path=ROOT/"dist"/folder/f"{package}-{version}-cp{abi}-cp{abi}-win_amd64.whl"
         sidecar=path.with_suffix(".whl.sha256")
         if digest(path.read_bytes())!=sidecar.read_text("ascii").split()[0]:
             raise ValueError(f"Incorrect SHA-256: {path.name}")
@@ -38,13 +39,13 @@ def retest_kit():
             if wheel.testzip():
                 raise ValueError(f"Corrupted wheel: {path.name}")
             if version==VERSION:
-                manifest=wheel.read(f"dearpygui-{version}.dist-info/revision.txt").decode()
+                manifest=wheel.read(f"dpgs-{version}.dist-info/revision.txt").decode()
                 for source in [*(ROOT/"src/lines").iterdir(),ROOT/"scripts/lines/integration.patch"]:
                     if source.is_file() and digest(source.read_bytes()) not in manifest:
                         raise ValueError(f"Stale {path.name}: {source.name}")
         for item in (path,sidecar):
             files[item.relative_to(ROOT).as_posix()]=item
-    out=ROOT/"dist/lines"/f"DPG-LINE-01-retest-{VERSION.split('+')[-1]}-win64.zip"
+    out=ROOT/"dist/dpgs"/f"dpgs-v{VERSION}-retest-win64.zip"
     sums=[]
     with ZipFile(out,"w",compression=ZIP_DEFLATED,compresslevel=5) as z:
         for name,path in sorted(files.items()):
@@ -64,7 +65,7 @@ def retest_kit():
 
 def build(source):
     docs = ROOT / "local-docs/lines"
-    dest = ROOT / "dist/lines"
+    dest = ROOT / "dist/dpgs"
     html = docs / "DPG-LINE-01.html"
     subprocess.run(["pandoc", "-f", "gfm", "--standalone", "--embed-resources",
                     "--toc", "--toc-depth=2", "--no-highlight", "--css=style.css",
@@ -74,7 +75,7 @@ def build(source):
     if "data:image/png;base64" not in html.read_text("utf8"):
         raise ValueError("Missing embedded screenshot")
     paths = {name: ROOT/name for name in ("Run_Full_Tests.bat","Run_Render_Retest.bat")}
-    for path in dest.glob("dearpygui-2.3.1+lines.2-cp310-*.whl*"):
+    for path in (ROOT/"dist/lines").glob("dearpygui-2.3.1+lines.2-cp310-*.whl*"):
         paths[path.relative_to(ROOT).as_posix()] = path
     for folder in ("scripts/lines", "testing/lines", "src/lines", "docs/lines"):
         for path in (ROOT/folder).iterdir():
@@ -96,17 +97,17 @@ def build(source):
                  "stock.log", "cycles-full.log", "pilot-summary.md", "final-summary.md",
                  "release310.log", "release313.log", "demo.json", "offline-build.log", "offline-check.json"):
         paths["evidence/"+file] = (EVIDENCE if file.endswith((".json", ".md")) else WORK)/file
-    for folder, version in (("dist/lines", VERSION), ("dist/baseline", "2.3.1")):
-        for path in (ROOT/folder).glob(f"dearpygui-{version}-*.whl*"):
+    for folder, package, version in (("dist/dpgs", "dpgs", VERSION), ("dist/baseline", "dearpygui", "2.3.1")):
+        for path in (ROOT/folder).glob(f"{package}-{version}-*.whl*"):
             paths[path.relative_to(ROOT).as_posix()] = path
     for abi in ("310","313"):
-        wheel = dest/f"dearpygui-{VERSION}-cp{abi}-cp{abi}-win_amd64.whl"
+        wheel = dest/f"dpgs-{VERSION}-cp{abi}-cp{abi}-win_amd64.whl"
         with ZipFile(wheel) as z:
             assert z.testzip() is None
             assert digest((ROOT/"scripts/lines/integration.patch").read_bytes()) in z.read(
-                f"dearpygui-{VERSION}.dist-info/revision.txt").decode()
+                f"dpgs-{VERSION}.dist-info/revision.txt").decode()
             if abi=="310":
-                module = digest(z.read("dearpygui/_dearpygui.pyd"))
+                module = digest(z.read("dpgs/_dearpygui.pyd"))
                 runs = list((EVIDENCE/"final-pilot").glob("*.json"))
                 assert len(runs)==12
                 for run in runs:
@@ -119,7 +120,7 @@ def build(source):
             assert check["passed"] and check["sha256"][wheel.name] == digest(wheel.read_bytes())
             paths["evidence/"+path.name] = path
     assert json.loads((WORK/"cycles-full.log").read_text().splitlines()[-1])["cycles"] == 100
-    archive = dest/"DPG-LINE-01-win64.zip"
+    archive = dest/f"dpgs-v{VERSION}-evidence-win64.zip"
     sums = []
     with ZipFile(archive,"w",compression=ZIP_DEFLATED,compresslevel=5) as z:
         for name,path in sorted(paths.items()):

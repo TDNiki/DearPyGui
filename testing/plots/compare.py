@@ -26,9 +26,11 @@ ROLES = ("baseline", "candidate")
 PROBE = r"""
 import ctypes, hashlib, json, os, platform, sys
 from pathlib import Path
-import dearpygui
-import dearpygui.dearpygui as api
-import dearpygui._dearpygui as native
+from importlib import import_module
+name=sys.argv[1]
+package=import_module(name)
+api=import_module(name+"."+name)
+native=import_module(name+"._dearpygui")
 
 class Display(ctypes.Structure):
     _fields_ = [('size',ctypes.c_uint32), ('name',ctypes.c_wchar*32),
@@ -45,7 +47,7 @@ def info(module):
     return dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 print(json.dumps(dict(host=platform.node(), os=platform.platform(), cpu=platform.processor(),
                       logical_cpus=os.cpu_count(), adapters=adapters, backend="Direct3D 11",
-                      python=sys.version, interpreter=sys.executable, version=dearpygui.__version__,
+                      python=sys.version, interpreter=sys.executable, version=package.__version__,
                       plot_api=getattr(api, "get_plot_api_version", lambda:0)(),
                       has_snapshots=hasattr(api,"get_plot_snapshot"),
                       line_api=api.get_line_style_api_version(), native=info(native), wrapper=info(api))))
@@ -53,15 +55,16 @@ print(json.dumps(dict(host=platform.node(), os=platform.platform(), cpu=platform
 
 
 def inspect_install(python, wheel, role, cwd):
-    info = json.loads(subprocess.check_output([python, "-I", "-B", "-c", PROBE], cwd=cwd))
+    name = "dearpygui" if role == "baseline" else "dpgs"
+    info = json.loads(subprocess.check_output([python, "-I", "-B", "-c", PROBE, name], cwd=cwd))
     info["wheel"] = str(wheel)
     info["sha256_wheel"] = hashlib.sha256(wheel.read_bytes()).hexdigest()
     with zipfile.ZipFile(wheel) as archive:
-        for field, name in (("native", "_dearpygui.pyd"), ("wrapper", "dearpygui.py")):
-            digest = hashlib.sha256(archive.read("dearpygui/" + name)).hexdigest()
+        for field, filename in (("native", "_dearpygui.pyd"), ("wrapper", name+".py")):
+            digest = hashlib.sha256(archive.read(name + "/" + filename)).hexdigest()
             if info[field]["sha256"] != digest:
-                raise ValueError(f"{role}: installed {name} differs from {wheel.name}")
-    if not wheel.name.startswith(f"dearpygui-{info['version']}-") or info["line_api"] != 1:
+                raise ValueError(f"{role}: installed {filename} differs from {wheel.name}")
+    if not wheel.name.startswith(f"{name}-{info['version']}-") or info["line_api"] != 1:
         raise ValueError(f"{role}: package or line API version mismatch")
     if role == "baseline" and info["version"] != "2.3.1+lines.3":
         raise ValueError("The baseline must be 2.3.1+lines.3")

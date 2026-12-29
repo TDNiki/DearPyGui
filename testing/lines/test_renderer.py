@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-import dearpygui.dearpygui as d
+import dpgs.dpgs as d
 
 from test_api import style
 from reference import layout

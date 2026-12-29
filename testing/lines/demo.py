@@ -2,7 +2,13 @@
 
 import math
 
-import dearpygui.dearpygui as d
+try:
+    import dpgs as d
+except ModuleNotFoundError as exc:
+    if exc.name != "dpgs":
+        raise
+    # The rollback check also runs this example against the archived wheel.
+    import dearpygui.dearpygui as d
 
 
 KINDS = ["solid", "dashed", "dotted", "dash_dot", "dash_dot_dot"]

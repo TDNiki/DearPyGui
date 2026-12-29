@@ -93,14 +93,15 @@ def host():
 
 
 def wheel(folder, abi, version):
-    p=ROOT/"dist"/folder/f"dearpygui-{version}-cp{abi}-cp{abi}-win_amd64.whl"
+    package="dpgs" if folder=="dpgs" else "dearpygui"
+    p=ROOT/"dist"/folder/f"{package}-{version}-cp{abi}-cp{abi}-win_amd64.whl"
     checksum=hashlib.sha256(p.read_bytes()).hexdigest()
     if checksum != p.with_suffix(".whl.sha256").read_text("ascii").split()[0].lower():
         raise ValueError(f"SHA-256 не совпадает — {p.name}")
     with zipfile.ZipFile(p) as z:
         if z.testzip():
             raise ValueError("Повреждён wheel")
-        module=hashlib.sha256(z.read("dearpygui/_dearpygui.pyd")).hexdigest()
+        module=hashlib.sha256(z.read(f"{package}/_dearpygui.pyd")).hexdigest()
     return p,checksum,module
 
 
@@ -210,7 +211,7 @@ class Suite:
             for original in (False,True) if abi=="310" and self.mode!="phase" else (False,):
                 key="base" if original else abi
                 try:
-                    path,sha,self.modules[key]=wheel("baseline" if original else "lines",
+                    path,sha,self.modules[key]=wheel("baseline" if original else "dpgs",
                         abi,"2.3.1" if original else VERSION)
                 except (ValueError,OSError,zipfile.BadZipFile) as exc:
                     self.note("Проверка wheel "+key,"fail",str(exc))
@@ -248,7 +249,7 @@ class Suite:
             return envs
         self.data["host"]["CPython 3.10 x64"]=str(exe)
         for key,version in (("previous","2.3.1+lines.2"),("310",VERSION)):
-            path,sha,self.modules[key]=wheel("lines","310",version)
+            path,sha,self.modules[key]=wheel("lines" if key=="previous" else "dpgs","310",version)
             self.data["host"][path.name]=sha
             envs[key]=self.install(exe,key,path)
         return envs
@@ -337,12 +338,22 @@ class Suite:
             if not envs.get("previous"):
                 self.note("Сравнение сборок","fail","Нет среды с lines.2.")
                 return
-            self.step("Контракт API lines.3",[py,*FLAGS,HERE/"test_api.py","-v"],90)
+            self.step("Контракт API dpgs",[py,*FLAGS,HERE/"test_api.py","-v"],90)
         tests=next((p for p in (ROOT/"source/testing",ROOT/"build/lines/baseline/testing",
                     ROOT/"testing") if (p/"simple_tests.py").exists()),None)
         if tests:
+            # Exercise the installed fork without editing the upstream test file
+            # or redirecting unrelated imports in the interpreter.
+            stock = self.work / "stock-tests"
+            stock.mkdir()
+            source = (tests/"simple_tests.py").read_text(encoding="utf-8-sig")
+            original = "import dearpygui.dearpygui as dpg"
+            if source.count(original) != 1:
+                raise ValueError("Unexpected import in upstream simple_tests.py")
+            (stock/"simple_tests.py").write_text(
+                source.replace(original, "import dpgs as dpg"), encoding="utf-8")
             self.step("Штатные тесты Dear PyGui",[py,*FLAGS,"-m","unittest","discover",
-                      "-s",tests,"-p","simple_tests.py","-v"],90)
+                      "-s",stock,"-p","simple_tests.py","-v"],90)
         else:
             self.note("Штатные тесты Dear PyGui","skip","Нет simple_tests.py")
         if self.mode=="check":
@@ -375,7 +386,7 @@ def main():
     mode.add_argument("--check",action="store_true",help="Offline checks without rendering")
     mode.add_argument("--phase",action="store_true",help="Geometry and scrolling phase tests with a viewport")
     mode.add_argument("--quick",action="store_true",help="Short smoke test with real windows")
-    parser.add_argument("--retest",action="store_true",help="Compare lines.2 and lines.3 in P1 and P2")
+    parser.add_argument("--retest",action="store_true",help="Compare lines.2 and dpgs in P1 and P2")
     parser.add_argument("--no-open",action="store_true",help="Do not launch the report in a browser")
     args=parser.parse_args()
     if args.retest and (args.phase or args.check):
@@ -392,7 +403,7 @@ def main():
             if suite.mode=="full":
                 print("Полный прогон занимает около 2 ч 15–30 мин.",flush=True)
             elif suite.mode=="retest":
-                print("Сравнение lines.2 и lines.3 занимает около часа.",flush=True)
+                print("Сравнение lines.2 и dpgs занимает около часа.",flush=True)
             awake=ctypes.windll.kernel32.SetThreadExecutionState(0x80000003)
         with tempfile.TemporaryDirectory(prefix="dpg-suite-",ignore_cleanup_errors=True) as temp:
             suite.work=Path(temp)

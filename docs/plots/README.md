@@ -1,26 +1,30 @@
-# Dear PyGui Plots on Windows x64
+# dpgs plots on Windows x64
 
 This fork extends Dear PyGui 2.3.1 with frame snapshots, linked axes, bounded histories and plot events. The [example](../../testing/plots/demo.py) shows a synthetic waveform, its envelope on Y2 and a static reference. Clear **Follow** to pan or zoom both panels together. Hover over the upper plot to read its right axis.
 
+For live dashed plots, see [phase tracking and tail replacement](PHASE.md).
+It covers the five build capabilities, switching a series between arrays and
+a ring, reading DPI and run diagnostics, and migrating from rc3.
+
 ## Install the preview
 
-Use standard 64-bit CPython 3.10 through 3.14, the Visual C++ x64 runtime and Direct3D 11. NumPy is optional. From a checkout of this tag, run
+Use standard 64-bit CPython 3.10 through 3.14, the Visual C++ x64 runtime and Direct3D 11. NumPy is optional. After [building a wheel](#building-and-verification), run from the project root
 
 ```powershell
 python -m venv .venv-plots
 $py = ".\.venv-plots\Scripts\python.exe"
-& $py -m pip install -r https://github.com/TDNiki/DearPyGui/releases/download/v2.3.1-plots.1rc1/requirements.txt
-& $py -I -c "import dearpygui.dearpygui as d; print(d.get_plot_api_version(), d.get_line_style_api_version())"
+& $py -m pip install --no-index --find-links dist/dpgs --pre dpgs
+& $py -I -c "import dpgs as d; print(d.get_plot_api_version(), d.get_line_style_api_version())"
 & $py -I testing/plots/demo.py
 ```
 
-The expected output is `0 1`. The **plot API is provisional**. Use `hasattr(dpg, "add_series_buffer")` or check the command you need. Line style API 1 remains available. For offline installation, extract the win64 ZIP and run `python -m pip install -r offline.txt` from the extracted directory in a fresh environment. Both installation methods verify the wheel hash.
+The expected output is `0 1`. The **plot API is provisional**. Use `hasattr(dpg, "add_series_buffer")` or check the command you need. Line style API 1 remains available. For offline installation, extract the win64 ZIP and run `python -m pip install -r offline.txt` from the extracted directory in a fresh environment. The offline installer checks the wheel against its pinned SHA-256 hash.
 
 This preview has only been exercised on Windows x64 with Direct3D 11. Multi-DPI visual checks, sustained throughput on two PCs and an hour of continuous streaming remain open. Occluded windows make timing and on-screen appearance unreliable. Avoid using this build to establish a frame-time budget.
 
 ## Command guide
 
-Import `dearpygui.dearpygui as d`. Commands use an active context between `d.create_context()` and `d.destroy_context()`, except for the API version checks. Widget parameters accept integer IDs or aliases. Pass a widget ID for a secondary axis. Zero selects the main axis. New state dictionaries contain numeric IDs and are independent copies. Snapshot operations use the most recent **completed** frame. A skipped item has no current snapshot. The examples below use variables created in the corresponding setup blocks.
+The examples use `import dpgs as d`. The longer form `import dpgs.dpgs as d` loads the same commands. Commands use an active context between `d.create_context()` and `d.destroy_context()`, except for the API version and capability checks. Widget parameters accept integer IDs or aliases. Pass a widget ID for a secondary axis. Zero selects the main axis. New state dictionaries contain numeric IDs and are independent copies. Snapshot operations use the most recent **completed** frame. A skipped item has no current snapshot. The examples below use variables created in the corresponding setup blocks.
 
 For the new operations handle `TypeError` for argument types, `ValueError` for invalid ranges, incompatible elements or options, `KeyError` for unknown IDs, `RuntimeError` for stale frames, revisions or context, and `MemoryError` for allocation failures. A lookup documented to return `None` is a normal result. Existing DPG commands can also report their usual DPG errors.
 
@@ -92,7 +96,7 @@ d.clear_series_buffer(buf)
 
 | Signature | Contract |
 | --- | --- |
-| `add_series_buffer(capacity, *, channels=2, x_start=None, x_step=None, tag=0, parent=0)` | Allocate 1 to 2³¹−1 points in a value registry. Channels 2–5 include X. Set both grid parameters for implicit X. Step is finite, nonzero and can be negative. |
+| `add_series_buffer(capacity, *, channels=2, x_start=None, x_step=None, tag=0, parent=0)` | Allocate 1 to 2,147,483,647 points in a value registry. Channels 2–5 include X. Set both grid parameters for implicit X. Step is finite, nonzero and can be negative. |
 | `bind_series_buffer(series, buffer, *, channels=None)` | Bind an empty line, scatter, stair, bar, digital or shade. Example mapping `channels=(0, 2)` selects X and the second Y. Multiple consumers can share one buffer. A bound series cannot use `source`, `set_value` or direct data replacement. |
 | `append_series_data(buffer, columns, *, expected_revision=None)` | Pass equal-length columns, omitting X for a grid. Lists, tuples and positively strided one-dimensional float32/64 buffers work. Explicit X must be finite. Nonfinite Y is retained. The result gives `written, dropped, size, revision`. Empty batches keep the revision. Stale writes fail atomically. |
 | `get_series_buffer_info(buffer)` | Capacity, channel count, size, absolute `first_index`, `next_index`, revision, `dropped_total`, grid start and step. |
@@ -187,18 +191,19 @@ d.bind_item_theme(plot, theme)
 
 ## Building and verification
 
-Use a full Git checkout with the upstream `v2.3.1` tag and the pinned dependency commits accessible. Open a Visual Studio 2022 x64 developer prompt with MSVC, Windows SDK including `fxc`, Ninja, CMake and the target interpreter on PATH. The builder exports Dear PyGui `719d068967ace64eb9ff4171f2052a0799fd6c35` and its submodules including ImPlot `4707b245fbcd69075b1a8a74fa8d2435561b3134`. It applies the two patches in `scripts/lines`, copies `src/lines` and `src/plots` and generates bindings from the compiled registry. Use the build script for this fork. The upstream checkout alone does not include these overlays.
+Use a full Git checkout with the upstream `v2.3.1` tag and the pinned dependency commits accessible. Open a Visual Studio 2022 x64 developer prompt with MSVC, Windows SDK including `fxc`, Ninja, CMake and the target interpreter on PATH. The builder exports Dear PyGui `719d068967ace64eb9ff4171f2052a0799fd6c35` and its submodules including ImPlot `4707b245fbcd69075b1a8a74fa8d2435561b3134`. It applies `integration.patch`, `plot.patch` and `dpgs.patch` from `scripts/lines`, copies `src/lines` and `src/plots` and generates bindings from the compiled registry. Use the build script for this fork. The upstream checkout alone does not include these overlays.
 
 ```powershell
 python scripts/lines/build.py
 $abi = python -c "import sys; print('cp3' + str(sys.version_info.minor))"
-$wheel = (Get-Item "dist/lines/*plots.1rc1-$abi-*.whl").FullName
-python -I testing/plots/check_release.py $wheel --full --output "local-docs/reports/plots/$abi.json"
+$version = (Get-Content scripts/lines/dpgs-version.txt -Raw).Trim()
+$wheel = (Get-Item "dist/dpgs/dpgs-$version-$abi-$abi-win_amd64.whl").FullName
+python -I testing/plots/check_release.py $wheel --full --output "local-docs/reports/dpgs/$abi.json"
 ```
 
-Repeat for each ABI. The wheel contains `dearpygui.py`, `_dearpygui.pyi`, `type_info.py` and `_dearpygui.pyd`. Its `.dist-info/revision.txt` records input and generated file hashes. The release checker runs in a disposable virtual environment. Omit `--full` for the non-window checks. Supply `--numpy path/to/matching_numpy.whl` for the array run. Full checks require an interactive Windows desktop. A framebuffer test alone cannot establish visible-window quality.
+Repeat for each ABI. The `dpgs` package contains `__init__.py`, `dpgs.py`, `_dearpygui.pyi`, `type_info.py` and `_dearpygui.pyd`. Its `.dist-info/revision.txt` records input and generated file hashes. The release checker runs in a disposable virtual environment. Omit `--full` for the non-window checks. Supply `--numpy path/to/matching_numpy.whl` for the array run. Full checks require an interactive Windows desktop. A framebuffer test alone cannot establish visible-window quality.
 
-Run `python scripts/lines/release.py dist/lines --tag v2.3.1-plots.1rc1` in a clean build directory with all five wheels and their matching `.sha256` files. Keep older packages in their own directory. Verify the offline bundle and rollback with `python -I testing/plots/check_install.py path/to/win64.zip path/to/previous.whl`. The previous wheel requires its sibling `.whl.sha256` file.
+Run `python scripts/lines/release.py dist/dpgs --tag "dpgs-v$version"` in a clean build directory with all five wheels and their matching `.sha256` files. Keep older packages in their own directory. Verify the offline bundle and rollback with `python -I testing/plots/check_install.py path/to/win64.zip path/to/previous.whl`. The previous wheel requires its sibling `.whl.sha256` file. To check coexistence in both import orders and after uninstalling each package, run `python -I testing/plots/check_namespace.py $wheel path/to/original.whl` with the matching upstream wheel.
 
 For performance experiments, install the previous and candidate wheels into separate environments on the same display. Replace the paths below with those environments and the matching wheels. Use an empty output directory per experiment. Keep the viewport visible throughout.
 
@@ -211,9 +216,10 @@ python testing/plots/compare.py --baseline-python $oldPython --baseline-wheel $o
 
 ## Rollback
 
-Close applications using the preview. In the same virtual environment run
+Close applications using the preview. To return to an existing upstream installation, switch the import back to `import dearpygui.dearpygui as dpg` and uninstall `dpgs`. To use the historical Lines build instead, use a dedicated environment. Its wheel replaces any installed `dearpygui` in that environment.
 
 ```powershell
+& $py -m pip uninstall -y dpgs
 & $py -m pip install --force-reinstall -r https://github.com/TDNiki/DearPyGui/releases/download/v2.3.1-lines.3/requirements.txt
 & $py -I -c "import dearpygui as p, dearpygui.dearpygui as d; print(p.__version__, d.get_line_style_api_version())"
 & $py -I testing/lines/demo.py

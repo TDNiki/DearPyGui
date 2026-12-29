@@ -6,7 +6,7 @@ import threading
 import unittest
 from ctypes import wintypes
 
-import dearpygui.dearpygui as d
+import dpgs.dpgs as d
 
 
 class Events(unittest.TestCase):

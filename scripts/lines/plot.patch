@@ -52,7 +52,7 @@
  
  	GContext->itemRegistry->allItems[id] = item.get();
  
-@@ -581,7 +599,13 @@
+@@ -581,7 +599,14 @@
  	MV_ITEM_TYPES
  	#undef X
  
@@ -64,7 +64,9 @@
 +    #include "plots/commands.inc"
 +    #undef PLOT_COMMAND
 +    methods.push_back({"get_line_style_api_version", [](PyObject*,PyObject*) { return PyLong_FromLong(1); }, METH_NOARGS, nullptr});
-     methods.push_back({"get_line_style_status", line_style_status, METH_O, nullptr});
+-    methods.push_back({"get_line_style_status", line_style_status, METH_O, nullptr});
++    methods.push_back({"get_plot_capabilities", Lines::capabilities, METH_NOARGS, nullptr});
++    methods.push_back({"get_line_style_status", reinterpret_cast<PyCFunction>(line_style_status), METH_VARARGS | METH_KEYWORDS, nullptr});
      methods.push_back({"retry_line_style_renderer", [](PyObject*,PyObject*) { Lines::retry(); return GetPyNone(); }, METH_NOARGS, nullptr});
      methods.push_back({"get_line_style_metrics", [](PyObject*,PyObject*) { mvPySafeLockGuard lk(GContext->mutex); return Lines::stats(); }, METH_NOARGS, nullptr});
 --- a/src/dearpygui_commands.h
@@ -326,7 +328,7 @@
  	Py_XINCREF(value);
  	item->setPyValue(value);
  	Py_XDECREF(value);
-@@ -4276,4 +4328,81 @@
+@@ -4276,4 +4328,82 @@
  #else
  	return ToPyInt(2L);
  #endif
@@ -393,6 +395,7 @@
 +                Py_INCREF(obj);
 +            } else if (i<count) return PyErr_Format(PyExc_TypeError,"%s needs %s",name,arg.name);
 +            else if (!strcmp(arg.default_value,"True")) obj=Py_NewRef(Py_True);
++            else if (!strcmp(arg.default_value,"False")) obj=Py_NewRef(Py_False);
 +            else if (!strcmp(arg.default_value,"None")) obj=Py_NewRef(Py_None);
 +            else obj=PyLong_FromLong(std::strtol(arg.default_value,nullptr,10));
 +            if (!obj) return nullptr;
@@ -576,10 +579,11 @@
          setup.about = "Adds a plot which is used to hold series, and can be drawn to with draw commands. For all _mod parameters use mvKey_ModX enums, or mvKey_ModDisabled to disable the modifier.";
          setup.category = { "Plotting", "Containers", "Widgets" };
          setup.createContextManager = true;
-@@ -4108,6 +4146,8 @@
+@@ -4108,6 +4146,9 @@
          args.push_back({ mvPyDataType::Bool, "shaded", mvArgType::KEYWORD_ARG, "False", "a filled region between the line and horizontal origin will be rendered; use add_shade_series for more advanced cases" });
  
          args.push_back({ mvPyDataType::Object, "line_style", mvArgType::KEYWORD_ARG, "None", "Line style API 1 dictionary or None" });
++        args.push_back({ mvPyDataType::String, "phase_mode", mvArgType::KEYWORD_ARG, "'legacy'", "Dash phase tracking: legacy or per_run" });
 +        args.push_back({ mvPyDataType::Bool, "no_legend", mvArgType::KEYWORD_ARG, "False", "Hide only the legend entry" });
 +        args.push_back({ mvPyDataType::Bool, "no_fit", mvArgType::KEYWORD_ARG, "False", "Exclude this series from fitting both axes" });
          setup.about = "Adds a line series to a plot.";

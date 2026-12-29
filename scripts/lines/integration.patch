@@ -141,17 +141,17 @@
  }
  
  static PyObject*
-+line_style_status(PyObject*, PyObject* arg)
++line_style_status(PyObject*, PyObject* args, PyObject* kw)
 +{
++    PyObject* tag=nullptr;
++    PyObject* phase=Py_False;
++    static const char* names[]={"item","include_phase",nullptr};
++    if (!PyArg_ParseTupleAndKeywords(args,kw,"O|$O:get_line_style_status",
++            const_cast<char**>(names),&tag,&phase)) return nullptr;
++    if (!PyBool_Check(phase)) return PyErr_Format(PyExc_TypeError,"include_phase must be bool");
++    if (!GContext) return PyErr_Format(PyExc_RuntimeError,"No Dear PyGui context");
 +    mvPySafeLockGuard lk(GContext->mutex);
-+    auto* item = GetItem(*GContext->itemRegistry, GetIDFromPyObject(arg));
-+    if (!item || item->type != mvAppItemType::mvLineSeries) {
-+        PyErr_SetString(PyExc_ValueError, "item must be a line series");
-+        return nullptr;
-+    }
-+    const auto& state = static_cast<mvLineSeries*>(item)->configData.line;
-+    const char* reason = state.native ? "" : Lines::deviceLost() ? "device_lost" : state.reason;
-+    return Py_BuildValue("{s:s,s:s}", "mode", state.native ? "native" : *reason ? "fallback" : "styled", "reason", reason);
++    return Lines::status(tag,phase==Py_True);
 +}
 +
 +static PyObject*

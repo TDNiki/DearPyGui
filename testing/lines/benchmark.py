@@ -27,9 +27,17 @@ def advance(n,offset,due):
 
 
 def sample(args, profile, mode, run):
-    import dearpygui
-    import dearpygui.dearpygui as d
-    import dearpygui._dearpygui as binary
+    # The reference interpreter contains only the historical Dear PyGui wheel.
+    # A broken import inside dpgs must still fail the run.
+    try:
+        import dpgs as package
+    except ModuleNotFoundError as exc:
+        if exc.name != "dpgs":
+            raise
+        import dearpygui as package
+    from importlib import import_module
+    d = import_module(package.__name__ + "." + package.__name__)
+    binary = import_module(package.__name__ + "._dearpygui")
     if (mode == 'A') == hasattr(d, "get_line_style_api_version"):
         raise ValueError("A needs the original DPG, other modes need the fork")
     plots, count, n = SIZES[profile]
@@ -169,7 +177,7 @@ def sample(args, profile, mode, run):
             print("Cache after deleting series:", remaining)
             return
         user = ctypes.windll.user32
-        result = dict(profile=profile, mode=mode, run=run, version=dearpygui.__version__,
+        result = dict(profile=profile, mode=mode, run=run, version=package.__version__,
                       sha256_pyd=hashlib.sha256(Path(binary.__file__).read_bytes()).hexdigest(),
                       python=sys.version, os=platform.platform(), seconds=args.seconds,
                       display=[user.GetSystemMetrics(0), user.GetSystemMetrics(1), user.GetDpiForSystem()],

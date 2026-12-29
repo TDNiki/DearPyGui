@@ -1,0 +1,305 @@
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -119,6 +119,11 @@
+ 
+ 
+ include(lines/CMakeLists.txt)
++list(APPEND MARVEL_SOURCES "dnd/api.cpp" "dnd/router.cpp")
++if(WIN32)
++    list(APPEND MARVEL_SOURCES "dnd/win32.cpp")
++    link_libraries(ole32 shell32)
++endif()
+ if(MVDIST_ONLY)
+     include("distribution.cmake")
+ else()
+--- a/src/mvAppItem.h
++++ b/src/mvAppItem.h
+@@ -14,6 +14,7 @@
+ #include "mvCallbackRegistry.h"
+ #include "mvPyUtils.h"
+ #include "mvAppItemTypes.inc"
++#include "dnd/dnd.h"
+ 
+ // forward declarations
+ class mvThemeManager;
+@@ -137,6 +138,7 @@
+     mvPyObject  callback         = nullptr;
+     mvPyObject  dragCallback     = nullptr;
+     mvPyObject  dropCallback     = nullptr;
++    dnd::Slot fileDrop;
+     // We store user_data as a pointer because that's how we'll need it when submitting
+     // the callback.  This is to pass user_data into mvAddCallback that comes from a
+     // different source than the callback owner (required for the drag callback).
+--- a/src/mvAppItem.cpp
++++ b/src/mvAppItem.cpp
+@@ -34,6 +34,7 @@
+ 
+ mvAppItem::~mvAppItem()
+ {
++    if (config.fileDrop) dnd::deleted(config.fileDrop);
+     plots::deleted(this);
+     plots::stream_deleted(this);
+     for (auto& childset : childslots)
+@@ -5668,6 +5669,7 @@
+     default: break;
+     }
+ 
++    if (dnd::supported(type)) dnd::arguments(args);
+     return FinalizeParser(setup, args);
+ }
+ 
+--- a/src/dearpygui.cpp
++++ b/src/dearpygui.cpp
+@@ -520,6 +520,8 @@
+ 
+ 	if (!GContext) return PyErr_Format(PyExc_RuntimeError,"No Dear PyGui context");
+     mvPySafeLockGuard construction_lock(GContext->mutex);
++    dnd::Change fileChange;
++    if (!dnd::prepare(type, {}, kwargs, fileChange)) return nullptr;
+     if (!plots::stream_validate(nullptr, kwargs) || !plots::validate_plot_format(type, kwargs))
+         return nullptr;
+ 	PreFetchItemInfo(&id, &parent, &before, &alias, args, kwargs);
+@@ -576,6 +578,7 @@
+     }
+ 
+ 	GContext->itemRegistry->allItems[id] = item.get();
++    if (fileChange.update) dnd::commit(item->config.fileDrop, fileChange);
+ 
+ 	// return raw UUID if alias not used
+ 	if (item->config.alias.empty())
+@@ -599,7 +602,10 @@
+ 	MV_ITEM_TYPES
+ 	#undef X
+ 
+-	methods.push_back({"_plot", plot_dispatch, METH_VARARGS, nullptr});
++	methods.push_back({"get_file_drop_api_version", dnd::version, METH_NOARGS, nullptr});
++    methods.push_back({"get_file_drop_status", dnd::status, METH_NOARGS, nullptr});
++    methods.push_back({"_file_drop", dnd::command, METH_VARARGS, nullptr});
++    methods.push_back({"_plot", plot_dispatch, METH_VARARGS, nullptr});
+     methods.push_back({"_generate_plot_bindings", plot_generate_bindings, METH_O, nullptr});
+     MV_ADD_COMMAND(get_plot_api_version);
+     #define PLOT_COMMAND(name,...) MV_ADD_COMMAND(name)
+--- a/src/dearpygui_commands.h
++++ b/src/dearpygui_commands.h
+@@ -2573,6 +2573,7 @@
+ 	auto window = GContext->viewport;
+ 	mvRenderFrame();
+ 	Py_END_ALLOW_THREADS;
++	dnd::dispatch();
+ 	plots::events_dispatch();
+ 	plots::scales_dispatch();
+ 
+@@ -2631,6 +2632,11 @@
+ 
+ 	else
+ 	{
++        if (!dnd::canDestroy())
++            return PyErr_Format(PyExc_RuntimeError, "Destroy the DND viewport on its owning thread outside a drag callback");
++        Py_BEGIN_ALLOW_THREADS;
++        dnd::shutdown();
++        Py_END_ALLOW_THREADS;
+ 		plots::stream_stop();
+ 		// Make sure everyone knows we're shutting down, even if stop_dearpygui
+ 		// was not called.  This also releases any waiting split_frame calls.
+@@ -2688,6 +2694,7 @@
+ 			if (GContext->viewport)
+ 				delete GContext->viewport;
+ 
++			dnd::reset();
+ 			delete GContext->itemRegistry;
+ 			delete GContext->callbackRegistry;
+ 			context_to_delete = GContext;
+@@ -3766,6 +3773,7 @@
+ 	PyObject* user_data = *(appitem->config.user_data);
+ 	PyDict_SetItemString(pdict, "user_data", user_data? user_data : Py_None);
+ 
++	if (!dnd::describe(*appitem, pdict)) { Py_DECREF(pdict); return nullptr; }
+ 	appitem->getSpecificConfiguration(pdict);
+ 	if (appitem->type == mvAppItemType::mvGroup) plots::alignment_config(*appitem, pdict);
+ 
+@@ -4070,7 +4078,7 @@
+ static PyObject*
+ configure_item(PyObject* self, PyObject* args, PyObject* kwargs)
+ {
+-
++    if (!GContext) return PyErr_Format(PyExc_RuntimeError,"Create a context first");
+ 	mvPySafeLockGuard lk(GContext->mutex);
+ 
+ 	mvUUID item = GetIDFromPyObject(PyTuple_GetItem(args, 0));
+@@ -4078,6 +4086,8 @@
+ 
+ 	if (appitem)
+ 	{
++        dnd::Change fileChange;
++        if (!dnd::prepare(appitem->type, appitem->config.fileDrop, kwargs, fileChange)) return nullptr;
+ 		if (!plots::validate(*appitem, kwargs) || !plots::stream_validate(appitem, kwargs)
+ 			|| !plots::scales_validate(*appitem, kwargs)) return nullptr;
+ 		if (appitem->type == mvAppItemType::mvLineSeries &&
+@@ -4085,9 +4095,11 @@
+             return nullptr;
+ 		appitem->handleKeywordArgs(kwargs, GetEntityCommand(appitem->type));
+ 		if (PyErr_Occurred()) return nullptr;
++        if (fileChange.update) dnd::commit(appitem->config.fileDrop, fileChange);
+ 	}
+ 	else
+ 	{
++		if (dnd::hasFields(kwargs)) return PyErr_Format(PyExc_KeyError, "Unknown file drop target");
+ 		mvThrowPythonError(mvErrorCode::mvItemNotFound, "configure_item",
+ 			"Item not found: " + std::to_string(item), nullptr);
+ 		return nullptr;
+@@ -4238,10 +4250,9 @@
+ static PyObject*
+ get_callback_queue(PyObject* self, PyObject* args, PyObject* kwargs)
+ {
+-	if (GContext->callbackRegistry->jobs.empty())
+-		return GetPyNone();
+-
+-	mvPySafeLockGuard lk(GContext->mutex);
++    mvPySafeLockGuard lk(GContext->mutex);
++    if (GContext->callbackRegistry->jobs.empty())
++        return dnd::manual(GetPyNone());
+ 
+ 	PyObject* pArgs = PyTuple_New(GContext->callbackRegistry->jobs.size());
+ 	for (int i = 0; i < GContext->callbackRegistry->jobs.size(); i++)
+@@ -4284,7 +4295,7 @@
+ 	}
+ 
+ 	GContext->callbackRegistry->jobs.clear();
+-	return pArgs;
++	return dnd::manual(pArgs);
+ }
+ 
+ static PyObject*
+--- a/src/mvCallbackRegistry.cpp
++++ b/src/mvCallbackRegistry.cpp
+@@ -2,6 +2,7 @@
+ #pragma hdrstop
+ 
+ #include "mvCallbackRegistry.h"
++#include "dnd/dnd.h"
+ 
+ #include "mvContext.h"
+ #include "mvItemRegistry.h"
+@@ -57,6 +58,7 @@
+ 		Py_END_ALLOW_THREADS;
+ 		t2();
+ 		GContext->callbackRegistry->callCount--;
++        dnd::wakePending();
+ 	}
+ 
+ 	return true;
+--- a/src/mvContext.cpp
++++ b/src/mvContext.cpp
+@@ -205,7 +205,9 @@
+     }
+ 
+     mvRunTasks();
++    dnd::beginFrame();
+     RenderItemRegistry(*GContext->itemRegistry);
++    dnd::publish();
+     plots::events_publish(GContext->frame);
+     plots::scales_publish(GContext->frame);
+     plots::publish(GContext->frame);
+--- a/src/mvAppItemState.cpp
++++ b/src/mvAppItemState.cpp
+@@ -66,6 +66,7 @@
+     if (state.mvPrevRectSize.x != state.rectSize.x || state.mvPrevRectSize.y != state.rectSize.y) { state.mvRectSizeResized = true; }
+     else state.mvRectSizeResized = false;
+     state.mvPrevRectSize = state.rectSize;
++    if (state.parent) dnd::capture(*state.parent);
+ }
+ 
+ void
+--- a/src/mvContainers.cpp
++++ b/src/mvContainers.cpp
+@@ -964,6 +964,7 @@
+ 
+         // TODO: Do we want to put an if statement to prevent further drawing if not shown?
+         ImGui::BeginChild(item.info.internalLabel.c_str(), ImVec2(config.autosize_x ? 0 : (float)item.config.width, config.autosize_y ? 0 : (float)item.config.height), config.childFlags, config.windowflags);
++        dnd::capture(item, true);
+         item.state.lastFrameUpdate = GContext->frame;
+         item.state.active = ImGui::IsItemActive();
+         item.state.deactivated = ImGui::IsItemDeactivated();
+@@ -1609,6 +1610,7 @@
+         }
+     }
+ 
++    dnd::capture(item, true);
+     ImDrawList* this_drawlist = ImGui::GetWindowDrawList();
+ 
+     float startx = (float)ImGui::GetCursorScreenPos().x;
+--- a/src/mvViewport_win32.cpp
++++ b/src/mvViewport_win32.cpp
+@@ -1,5 +1,6 @@
+ #include "mvWindowsSpecifics.h"
+ #include "lines/style.h"
++#include "dnd/dnd.h"
+ 
+ 
+ static BYTE gprevious_ime_char;
+@@ -120,6 +121,7 @@
+ 	// - When io.WantCaptureKeyboard is true, do not dispatch keyboard input data to your main application.
+ 	// Generally you may always pass all inputs to dear imgui, and hide them from your application based on those two flags.
+ 
++	dnd::sync();
+ 	if (GContext->IO.waitForInput)
+ 		::WaitMessage();
+ 
+@@ -137,6 +139,7 @@
+ 		}
+ 	}
+ 
++	dnd::sync();
+ 	StartNewFrame();
+ 	return true;
+ }
+@@ -146,6 +149,7 @@
+ static LRESULT
+ mvHandleMsg(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept
+ {
++	if (dnd::message(msg)) return 0;
+ 	if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
+ 		return true;
+ 
+@@ -250,7 +254,7 @@
+ 
+ 	case WM_TIMER:
+ 	{
+-		if (wParam == resizeTimerID)
++		if (wParam == resizeTimerID && !dnd::inside())
+ 		{
+ 			Lines::timerFrame();
+ 			// TODO: we probably need a separate mutex for ApplyViewportParms
+@@ -276,8 +280,11 @@
+ 			mvAddOwnerlessCallback(GContext->callbackRegistry->onCloseCallback, GContext->callbackRegistry->onCloseCallbackUserData);
+ 			return 0;
+ 		}
++		if (dnd::deferClose()) return 0;
++		dnd::shutdown();
+ 		StopRendering();
+ 		DestroyWindow(hWnd);
++		viewportData->handle = nullptr;
+ 		::PostQuitMessage(0);
+ 		return 0;
+ 	case WM_INPUTLANGCHANGE:
+@@ -433,6 +440,9 @@
+ 
+ 	// Setup Platform/Renderer bindings
+ 	ImGui_ImplWin32_Init(viewportData->handle);
++    Py_BEGIN_ALLOW_THREADS;
++    dnd::shown(viewportData->handle);
++    Py_END_ALLOW_THREADS;
+ 
+ }
+ 
+@@ -454,8 +464,9 @@
+ mvCleanupViewport(mvViewport& viewport)
+ {
+ 	mvViewportData* viewportData = (mvViewportData*)viewport.platformSpecifics;
++	dnd::shutdown();
+ 	ImGui_ImplWin32_Shutdown();
+-	::DestroyWindow(viewportData->handle);
++	if (viewportData->handle) ::DestroyWindow(viewportData->handle);
+ 	::UnregisterClass(viewportData->wc.lpszClassName, viewportData->wc.hInstance);
+     delete viewportData;
+     viewport.platformSpecifics = nullptr;

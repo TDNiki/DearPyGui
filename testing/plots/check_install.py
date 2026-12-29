@@ -12,16 +12,18 @@ CHECK = r"""
 import ctypes, hashlib, importlib.metadata, runpy, sys, zipfile
 from pathlib import Path
 ctypes.windll.kernel32.SetErrorMode(3)
-import dearpygui.dearpygui as d
-import dearpygui._dearpygui as native
+from importlib import import_module
 wheel, demo = map(Path, sys.argv[1:])
-version = importlib.metadata.version("dearpygui")
+name = wheel.name.split("-")[0]
+d = import_module(name + "." + name)
+native = import_module(name + "._dearpygui")
+version = importlib.metadata.version(name)
 assert version == wheel.name.split("-")[1] and d.get_line_style_api_version() == 1
 with zipfile.ZipFile(wheel) as package:
     for module in (native, d):
         path = Path(module.__file__).resolve()
         assert path.is_relative_to(Path(sys.prefix).resolve())
-        assert path.read_bytes() == package.read("dearpygui/" + path.name)
+        assert path.read_bytes() == package.read(name + "/" + path.name)
 if version.endswith("lines.3"):
     assert not hasattr(d, "add_series_buffer")
     example = runpy.run_path(str(demo))
@@ -60,6 +62,7 @@ def main():
             (wheel,) = [name for name in z.namelist() if name.endswith(f"-{abi}-{abi}-win_amd64.whl")]
             z.extract("offline.txt", folder)
             candidate = Path(z.extract(wheel, folder))
+            phase_demo = Path(z.extract("phase_demo.py", folder)) if "phase_demo.py" in z.namelist() else None
         python = path / "env/Scripts/python.exe"
 
         def run(*cmd):
@@ -71,8 +74,15 @@ def main():
         run(*pip, "-r", "offline.txt")
         probe = [python, "-I", "-B", "-X", "faulthandler", "-c", CHECK]
         run(*probe, candidate, ROOT / "testing/plots/demo.py")
+        if phase_demo:
+            run(*probe, candidate, phase_demo)
+        # The fork is a separate distribution. Remove it before exercising the
+        # previous example so a lingering import cannot hide a broken rollback.
+        run(sys.executable, "-I", "-m", "pip", "--python", python,
+            "--disable-pip-version-check", "uninstall", "--yes", "dpgs")
         run(*pip, "--force-reinstall", old)
-        run(*probe, old, ROOT / "testing/lines/demo.py")
+        run(*probe, old, ROOT / ("testing/lines/demo.py" if old.name.split("-")[1].endswith("lines.3")
+                                 else "testing/plots/demo.py"))
 
 
 if __name__ == "__main__":

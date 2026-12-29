@@ -1,0 +1,343 @@
+--- a/src/dearpygui_commands.h
++++ b/src/dearpygui_commands.h
+@@ -2123,8 +2123,18 @@
+ 	mvViewport* viewport = GContext->viewport;
+ 	if (viewport)
+ 	{
+-		mvShowViewport(*viewport, minimized, maximized);
+-		GContext->graphics = setup_graphics(*viewport);
++#ifdef _WIN32
++        if (viewport->shown || !viewport->platformSpecifics)
++            return PyErr_Format(PyExc_RuntimeError, "Viewport already shown or closed");
++#endif
++        mvShowViewport(*viewport, minimized, maximized);
++        GContext->graphics = setup_graphics(*viewport);
++#ifdef _WIN32
++        if (!GContext->graphics.ok) {
++            mvCleanupViewport(*viewport);
++            return PyErr_Format(PyExc_RuntimeError, "Cannot initialize the Windows viewport or D3D11 device");
++        }
++#endif
+ 		viewport->shown = true;
+ 	}
+ 	else
+@@ -2572,8 +2582,8 @@
+ 	Py_BEGIN_ALLOW_THREADS;
+ 	auto window = GContext->viewport;
+ 	mvRenderFrame();
++	dnd::dispatch();
+ 	Py_END_ALLOW_THREADS;
+-	dnd::dispatch();
+ 	plots::events_dispatch();
+ 	plots::scales_dispatch();
+ 
+@@ -2679,8 +2689,9 @@
+             if (GContext->graphics.ok) {
+                 cleanup_graphics(GContext->graphics);
+                 GContext->graphics = {};
++            }
++            if (GContext->viewport && GContext->viewport->platformSpecifics)
+                 mvCleanupViewport(*GContext->viewport);
+-            }
+ #endif
+ 			ImNodes::DestroyContext();
+ 			ImPlot::DestroyContext();
+--- a/src/mvWindowsSpecifics.h
++++ b/src/mvWindowsSpecifics.h
+@@ -20,13 +20,18 @@
+ struct mvViewportData
+ {
+ 	HWND       handle = nullptr;
+-	WNDCLASSEX wc;
++    WNDCLASSEX wc{};
++    ATOM registeredClass = 0;
++    HICON smallIcon = nullptr;
++    HICON largeIcon = nullptr;
++    bool platformReady = false;
+ 	MSG        msg;
+ 	DWORD      modes;
+ };
+ 
+ struct mvGraphics_D3D11
+ {
++    UINT presentFlags = 0;
+ 	ID3D11Device*           device        = nullptr;
+ 	ID3D11DeviceContext*    deviceContext = nullptr;
+ 	IDXGISwapChain*         swapChain     = nullptr;
+--- a/src/mvViewport_win32.cpp
++++ b/src/mvViewport_win32.cpp
+@@ -139,8 +139,9 @@
+ 		}
+ 	}
+ 
+-	dnd::sync();
+-	StartNewFrame();
++    dnd::sync();
++    dnd::dispatch(); // Complete OLE message processing before starting the next scene.
++    StartNewFrame();
+ 	return true;
+ }
+ 
+@@ -356,7 +357,7 @@
+ 		GetModuleHandle(nullptr), nullptr, nullptr, nullptr, nullptr,
+ 		_T(viewport.title.c_str()), nullptr
+ 	};
+-	RegisterClassEx(&viewportData->wc);
++    viewportData->registeredClass = RegisterClassEx(&viewportData->wc);
+ 
+ 	mvHandleModes(viewport);
+ 	viewportData->handle = CreateWindow(viewportData->wc.lpszClassName, _T(viewport.title.c_str()),
+@@ -365,7 +366,11 @@
+ 		viewport.actualWidth, viewport.actualHeight,
+ 		nullptr, nullptr, viewportData->wc.hInstance, nullptr);
+ 
+-	viewport.clientHeight = viewport.actualHeight;
++    if (!viewportData->handle) {
++        dnd::shown(nullptr);
++        return;
++    }
++    viewport.clientHeight = viewport.actualHeight;
+ 	viewport.clientWidth = viewport.actualWidth;
+ 
+ 	if (!viewport.small_icon.empty())
+@@ -374,7 +379,7 @@
+ 		if (hIcon)
+ 		{
+ 			SendMessage(viewportData->handle, WM_SETICON, ICON_SMALL, (LPARAM)hIcon);
+-			SendMessage(GetWindow(viewportData->handle, GW_OWNER), WM_SETICON, ICON_SMALL, (LPARAM)hIcon);
++            viewportData->smallIcon = static_cast<HICON>(hIcon);
+ 		}
+ 	}
+ 
+@@ -384,7 +389,7 @@
+ 		if (hIcon)
+ 		{
+ 			SendMessage(viewportData->handle, WM_SETICON, ICON_BIG, (LPARAM)hIcon);
+-			SendMessage(GetWindow(viewportData->handle, GW_OWNER), WM_SETICON, ICON_BIG, (LPARAM)hIcon);
++            viewportData->largeIcon = static_cast<HICON>(hIcon);
+ 		}
+ 	}
+ 
+@@ -439,7 +444,7 @@
+ 	SetDefaultTheme();
+ 
+ 	// Setup Platform/Renderer bindings
+-	ImGui_ImplWin32_Init(viewportData->handle);
++    viewportData->platformReady = ImGui_ImplWin32_Init(viewportData->handle);
+     Py_BEGIN_ALLOW_THREADS;
+     dnd::shown(viewportData->handle);
+     Py_END_ALLOW_THREADS;
+@@ -464,10 +469,14 @@
+ mvCleanupViewport(mvViewport& viewport)
+ {
+ 	mvViewportData* viewportData = (mvViewportData*)viewport.platformSpecifics;
+-	dnd::shutdown();
+-	ImGui_ImplWin32_Shutdown();
+-	if (viewportData->handle) ::DestroyWindow(viewportData->handle);
+-	::UnregisterClass(viewportData->wc.lpszClassName, viewportData->wc.hInstance);
++    if (!viewportData) return;
++    dnd::shutdown();
++    if (viewportData->platformReady) ImGui_ImplWin32_Shutdown();
++    if (viewportData->handle) ::DestroyWindow(viewportData->handle);
++    if (viewportData->smallIcon) ::DestroyIcon(viewportData->smallIcon);
++    if (viewportData->largeIcon) ::DestroyIcon(viewportData->largeIcon);
++    if (viewportData->registeredClass)
++        ::UnregisterClass(MAKEINTATOM(viewportData->registeredClass), viewportData->wc.hInstance);
+     delete viewportData;
+     viewport.platformSpecifics = nullptr;
+ }
+@@ -480,7 +489,8 @@
+ 		return;
+ 	Lines::frameReady();
+ 	Render();
+-	Lines::frameDrawn();
++    dnd::dispatch(); // Deliver layout-driven transitions before Present can block.
++    Lines::frameDrawn();
+ 	present(GContext->graphics, GContext->viewport->clearColor, GContext->viewport->vsync);
+ 	Lines::afterPresent();
+ }
+--- a/src/mvGraphics_win32.cpp
++++ b/src/mvGraphics_win32.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include "mvWindowsSpecifics.h"
+ #include "lines/style.h"
++#include "lines/viewport_device.h"
++#include "dnd/dnd.h"
+ 
+ static std::vector <IDXGIAdapter*>
+ EnumerateAdapters()
+@@ -38,10 +40,9 @@
+ setup_graphics(mvViewport& viewport)
+ {
+ 	mvGraphics graphics{};
+-	graphics.backendSpecifics = new mvGraphics_D3D11();
+-
+-	mvViewportData* viewportData = (mvViewportData*)viewport.platformSpecifics;
+-	mvGraphics_D3D11* graphicsData = (mvGraphics_D3D11*)graphics.backendSpecifics;
++    auto* viewportData = static_cast<mvViewportData*>(viewport.platformSpecifics);
++    if (!viewportData || !viewportData->handle || !viewportData->platformReady) return graphics;
++    auto graphicsData = std::make_unique<mvGraphics_D3D11>();
+ 
+ 	// Setup swap chain
+ 	DXGI_SWAP_CHAIN_DESC sd;
+@@ -66,49 +67,25 @@
+         ~ReleaseAdapters() { for (auto adapter : adapters) adapter->Release(); }
+     } releaseAdapters{adapters};
+ 
+-	UINT createDeviceFlags = 0;
+-	D3D_FEATURE_LEVEL featureLevel;
+-	const D3D_FEATURE_LEVEL featureLevelArray[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0, };
+-
+-	// use default adapter
+-	if (GContext->IO.info_auto_device)
+-	{
+-
+-		int index = 0;
+-		SIZE_T adapterMemory = 0;
+-
+-		for (int i = 0; i < adapters.size(); i++)
+-		{
+-			DXGI_ADAPTER_DESC adpdesc;
+-			adapters[i]->GetDesc(&adpdesc);
+-			if (adpdesc.DedicatedVideoMemory > adapterMemory)
+-			{
+-				adapterMemory = adpdesc.DedicatedVideoMemory;
+-				index = i;
+-			}
+-
+-		}
+-
+-		if (D3D11CreateDeviceAndSwapChain(adapters[index], D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+-			createDeviceFlags, featureLevelArray, 2, D3D11_SDK_VERSION, &sd, &graphicsData->swapChain,
+-			&graphicsData->device, &featureLevel, &graphicsData->deviceContext) != S_OK)
+-			return graphics;
+-	}
+-	else if (GContext->IO.info_device == -1)
+-	{
+-		if (D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+-			createDeviceFlags, featureLevelArray, 2, D3D11_SDK_VERSION, &sd, &graphicsData->swapChain,
+-			&graphicsData->device, &featureLevel, &graphicsData->deviceContext) != S_OK)
+-			return graphics;
+-	}
+-	else
+-	{
+-
+-		if (D3D11CreateDeviceAndSwapChain(adapters[GContext->IO.info_device], D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+-			createDeviceFlags, featureLevelArray, 2, D3D11_SDK_VERSION, &sd, &graphicsData->swapChain,
+-			&graphicsData->device, &featureLevel, &graphicsData->deviceContext) != S_OK)
+-			return graphics;
+-	}
++    IDXGIAdapter* requested = nullptr;
++    if (GContext->IO.info_auto_device) {
++        SIZE_T maxMemory = 0;
++        for (auto* adapter : adapters) {
++            DXGI_ADAPTER_DESC desc{};
++            if (SUCCEEDED(adapter->GetDesc(&desc)) && (!requested || desc.DedicatedVideoMemory > maxMemory)) {
++                requested = adapter;
++                maxMemory = desc.DedicatedVideoMemory;
++            }
++        }
++    } else if (GContext->IO.info_device != -1) {
++        auto index = static_cast<size_t>(GContext->IO.info_device);
++        if (index >= adapters.size()) return graphics;
++        requested = adapters[index];
++    }
++    if (!ViewportDevice::create(requested,sd,*graphicsData)) {
++        ViewportDevice::release(*graphicsData);
++        return graphics;
++    }
+ 
+ 	if (!GContext->IO.altEnterFullscreen)
+ 	{
+@@ -121,14 +98,15 @@
+ 		}
+ 	}
+ 
+-	// create render target
+-	graphicsData->swapChain->GetBuffer(0, IID_PPV_ARGS(&graphicsData->backBuffer));
+-	graphicsData->device->CreateRenderTargetView(graphicsData->backBuffer, nullptr, &graphicsData->target);
+-
+-	graphics.ok = true;
+-
+-	ImGui_ImplDX11_Init(graphicsData->device, graphicsData->deviceContext);
+-
++    if (FAILED(graphicsData->swapChain->GetBuffer(0,IID_PPV_ARGS(&graphicsData->backBuffer))) ||
++        FAILED(graphicsData->device->CreateRenderTargetView(graphicsData->backBuffer,nullptr,&graphicsData->target)) ||
++        !ImGui_ImplDX11_Init(graphicsData->device,graphicsData->deviceContext)) {
++        ViewportDevice::release(*graphicsData);
++        ViewportDevice::clear();
++        return graphics;
++    }
++    graphics.ok = true;
++    graphics.backendSpecifics = graphicsData.release();
+ 	return graphics;
+ }
+ 
+@@ -137,40 +115,11 @@
+ {
+ 	mvGraphics_D3D11* graphicsData = (mvGraphics_D3D11*)graphics.backendSpecifics;
+ 
+-	ImGui_ImplDX11_Shutdown();
+-
+-	if (graphicsData->target)
+-	{
+-		graphicsData->target->Release();
+-		graphicsData->target = nullptr;
+-	}
+-
+-	if (graphicsData->backBuffer)
+-	{
+-		graphicsData->backBuffer->Release();
+-		graphicsData->backBuffer = nullptr;
+-	}
+-
+-	if (graphicsData->swapChain)
+-	{
+-		graphicsData->swapChain->Release();
+-		graphicsData->swapChain = nullptr;
+-	}
+-
+-	if (graphicsData->deviceContext)
+-	{
+-		graphicsData->deviceContext->Release();
+-		graphicsData->deviceContext = nullptr;
+-	}
+-
+-	if (graphicsData->device)
+-	{
+-		graphicsData->device->Release();
+-		graphicsData->device = nullptr;
+-	}
+-
+-	delete graphicsData;
+-	graphicsData = nullptr;
++    if (!graphicsData) return;
++    ImGui_ImplDX11_Shutdown();
++    ViewportDevice::release(*graphicsData);
++    delete graphicsData;
++    graphics = {};
+ 
+ }
+ 
+@@ -213,7 +162,8 @@
+ 	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+ 	Lines::finish();
+ 
+-	static UINT presentFlags = 0;
++    auto& presentFlags = graphicsData->presentFlags;
++    const bool manualDrop = dnd::takeManualDrop();
+ 	Lines::beforePresent();
+ 	HRESULT hr = graphicsData->swapChain->Present(vsync ? 1 : 0, presentFlags);
+     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+@@ -222,7 +172,9 @@
+ 	{
+ 		Lines::occluded();
+ 		presentFlags = DXGI_PRESENT_TEST;
+-		Sleep(20);
++        // A manual callback can only run once render_dearpygui_frame returns.
++        // Skip the occlusion back-off once per pending batch, not on idle frames.
++        if (!manualDrop) Sleep(20);
+ 	}
+ 	else
+ 		presentFlags = 0;

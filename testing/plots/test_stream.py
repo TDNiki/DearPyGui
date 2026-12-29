@@ -7,7 +7,7 @@ from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
-import dearpygui.dearpygui as d
+import dpgs.dpgs as d
 
 
 DASHES = dict(kind="dashed", width=2, phase=0, cap="butt", antialias=False, protect_peaks=False)

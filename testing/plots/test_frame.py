@@ -4,7 +4,7 @@ import math
 import random
 import unittest
 
-import dearpygui.dearpygui as d
+import dpgs.dpgs as d
 
 
 class FrameTests(unittest.TestCase):

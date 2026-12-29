@@ -15,11 +15,17 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "719d068967ace64eb9ff4171f2052a0799fd6c35"
-VERSION = "2.3.1+plots.1rc1"
+# Keep the CPython import path stable. The fourth release component identifies
+# the fork revision and sorts after the previous upstream+local builds.
+VERSION = Path(__file__).with_name("dpgs-version.txt").read_text("ascii").strip()
 WORK = ROOT / "build" / "lines"
 GIT = ["git", "-c", f"safe.directory={ROOT.as_posix()}"]
 PATCH = ROOT / "scripts/lines/integration.patch"
 PLOT_PATCH = ROOT / "scripts/lines/plot.patch"
+NAMESPACE_PATCH = ROOT / "scripts/lines/dpgs.patch"
+DND_PATCH = ROOT / "scripts/lines/dnd.patch"
+VIEWPORT_PATCH = ROOT / "scripts/lines/viewport.patch"
+MODULES = ("src/lines", "src/plots", "src/dnd")
 GENERATOR = ROOT / "scripts/lines/generate.py"
 
 
@@ -64,7 +70,10 @@ def export(dest, baseline, deps):
     if not baseline:
         git("apply", "--ignore-space-change", "--directory", dest.relative_to(ROOT).as_posix(), PATCH)
         git("apply", "--ignore-space-change", "--directory", dest.relative_to(ROOT).as_posix(), PLOT_PATCH)
-        for directory in ("src/lines", "src/plots"):
+        git("apply", "--ignore-space-change", "--directory", dest.relative_to(ROOT).as_posix(), NAMESPACE_PATCH)
+        git("apply", "--ignore-space-change", "--directory", dest.relative_to(ROOT).as_posix(), DND_PATCH)
+        git("apply", "--ignore-space-change", "--directory", dest.relative_to(ROOT).as_posix(), VIEWPORT_PATCH)
+        for directory in MODULES:
             shutil.copytree(ROOT / directory, dest / directory, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
 
@@ -72,22 +81,32 @@ def wheel(src, binary, abi, baseline=False):
     """Package the upstream Python modules and the compiled extension (PEP 427)."""
     version = "2.3.1" if baseline else VERSION
     tag = f"cp{abi}-cp{abi}-win_amd64"
-    output = ROOT / "dist" / ("baseline" if baseline else "lines")
+    output = ROOT / "dist" / ("baseline" if baseline else "dpgs")
     output.mkdir(exist_ok=True, parents=True)
-    target = output / f"dearpygui-{version}-{tag}.whl"
-    info = f"dearpygui-{version}.dist-info"
+    package = "dearpygui" if baseline else "dpgs"
+    target = output / f"{package}-{version}-{tag}.whl"
+    info = f"{package}-{version}.dist-info"
     files = {}
     for name in ("dearpygui.py", "_dearpygui.pyi", "demo.py", "experimental.py", "type_info.py"):
-        files["dearpygui/" + name] = (src / "dearpygui" / name).read_bytes()
-    files["dearpygui/_dearpygui.pyd"] = binary.read_bytes()
-    files["dearpygui/__init__.py"] = f"__version__ = '{version}'\n".encode()
+        # Only the public package changes. Preserve the private extension's
+        # PyInit symbol and the upstream source layout for the baseline build.
+        installed = package + ".py" if name == "dearpygui.py" else name
+        files[f"{package}/{installed}"] = (src / "dearpygui" / name).read_bytes()
+    files[f"{package}/_dearpygui.pyd"] = binary.read_bytes()
+    init = f"__version__ = '{version}'\n"
+    if not baseline:
+        files[f"{package}/py.typed"] = b""
+        init += "from .dpgs import *\n"
+    files[f"{package}/__init__.py"] = init.encode()
+    project = "Dear PyGui" if baseline else "dpgs (Dear PyGui fork)"
+    generator = "dpg-lines" if baseline else "dpgs"
     files[f"{info}/METADATA"] = (
-        f"Metadata-Version: 2.1\nName: dearpygui\nVersion: {version}\n"
-        "Summary: Dear PyGui for Windows x64\nLicense: MIT\nRequires-Python: >=3.10\n\n"
+        f"Metadata-Version: 2.1\nName: {package}\nVersion: {version}\n"
+        f"Summary: {project} for Windows x64\nLicense: MIT\nRequires-Python: >=3.10\n\n"
         "Portions of this software are copyright (c) 2019 The FreeType Project (www.freetype.org). "
         "All rights reserved.\n").encode()
     files[f"{info}/WHEEL"] = (
-        f"Wheel-Version: 1.0\nGenerator: dpg-lines\nRoot-Is-Purelib: false\nTag: {tag}\n").encode()
+        f"Wheel-Version: 1.0\nGenerator: {generator}\nRoot-Is-Purelib: false\nTag: {tag}\n").encode()
     files[f"{info}/licenses/LICENSE"] = (src / "LICENSE").read_bytes()
     for path in (src / "thirdparty").glob("*/LICENSE*"):
         files[f"{info}/licenses/{path.parent.name}-{path.name}"] = path.read_bytes()
@@ -101,16 +120,16 @@ def wheel(src, binary, abi, baseline=False):
     for dependency in ("imgui", "implot", "freetype"):
         revision.append(dependency + " " + git("rev-parse", f"{BASE}:thirdparty/{dependency}"))
     if not baseline:
-        revision.extend(["line_style API 1", "plot API 0 (release candidate)"])
-        for path in (PATCH, PLOT_PATCH, GENERATOR):
+        revision.extend(["line_style API 1", "plot API 0 (release candidate)", "file_drop API 0 (release candidate)"])
+        for path in (PATCH, PLOT_PATCH, NAMESPACE_PATCH, DND_PATCH, VIEWPORT_PATCH, GENERATOR):
             revision.append(f"{path.name} SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}")
-        for folder in ("src/lines", "src/plots"):
+        for folder in MODULES:
             for path in sorted((src / folder).iterdir()):
                 if path.is_file():
                     stamp = hashlib.sha256(path.read_bytes()).hexdigest()
                     revision.append(f"{folder}/{path.name} SHA256 {stamp}")
-        for name in ("dearpygui.py", "_dearpygui.pyi", "type_info.py", "_dearpygui.pyd"):
-            revision.append(f"{name} SHA256 " + hashlib.sha256(files["dearpygui/" + name]).hexdigest())
+        for name in ("dpgs.py", "_dearpygui.pyi", "type_info.py", "_dearpygui.pyd"):
+            revision.append(f"{name} SHA256 " + hashlib.sha256(files[package + "/" + name]).hexdigest())
     files[f"{info}/revision.txt"] = ("\n".join(revision)+"\n").encode()
     record = io.StringIO()
     writer = csv.writer(record)
@@ -126,7 +145,8 @@ def wheel(src, binary, abi, baseline=False):
     target.with_suffix(".whl.sha256").write_text(f"{result}  {target.name}\n", encoding="ascii")
     with zipfile.ZipFile(target) as packed:
         for name in ("dearpygui.py", "_dearpygui.pyi", "type_info.py"):
-            if packed.read("dearpygui/" + name) != (src / "dearpygui" / name).read_bytes():
+            installed = package + ".py" if name == "dearpygui.py" else name
+            if packed.read(f"{package}/{installed}") != (src / "dearpygui" / name).read_bytes():
                 raise RuntimeError(f"Generated binding mismatch: {name}")
     print(target, result)
 

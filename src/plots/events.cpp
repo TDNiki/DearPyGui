@@ -1,6 +1,7 @@
 #include "mvPyUtils.h"
 #pragma hdrstop
 #include "events.h"
+#include "stream.h"
 #include "mvPlotting.h"
 #include "mvContainers.h"
 #include "mvThemes.h"
@@ -33,6 +34,7 @@ struct Ref {
 };
 
 struct Series {
+    Lines::LineFrame line;
     Ref source;
     ID plot = 0, owner = 0;
     ImGuiID key = 0;
@@ -379,7 +381,19 @@ void events_after_series(mvAppItem& item) {
         if (!item.childslots[3].empty() && native->NameOffset >= 0)
             payloads(item);
     }
+    if (s.drawn && item.type==Type::mvLineSeries) {
+        Lines::capture(s.line, static_cast<mvLineSeries&>(item).configData.line);
+        s.line.ring=stream_revision(&item,s.line.revision);
+    }
     GImPlot->NextItemData.HasHidden = false;
+}
+
+const Lines::LineFrame* line_frame(mvAppItem* item,int& frame) {
+    auto& published=state.published;
+    auto it=published.series.find(item->uuid);
+    if(it==published.series.end() || !it->second.drawn || it->second.source.live()!=item) return nullptr;
+    frame=published.index;
+    return &it->second.line;
 }
 
 void events_legend(ID owner, ImPlotItemGroup& items) {
@@ -510,7 +524,7 @@ void hover_changes(const Map& before, const Map& after, const char* name) {
     }
 }
 
-constexpr const char* ticketName = "dearpygui.plot.event";
+constexpr const char* ticketName = "dpgs.plot.event";
 void expire_ticket(PyObject* obj) {
     delete static_cast<Ticket*>(PyCapsule_GetPointer(obj, ticketName));
 }
@@ -563,7 +577,11 @@ void events_publish(int frame) {
             emit(s.plot, s.source, "legend_toggle", {s.visible ? 1.0 : 0.0}, 0, s.api ? "api" : "user");
         if (s.participated) state.commands.erase(pair.first);
         if (s.visible) state.switches.erase(pair.first);
-        else state.switches[pair.first] = s;
+        else {
+            auto& saved=state.switches[pair.first];
+            saved=s;
+            saved.line.cache.reset();
+        }
     }
     for (auto it = state.switches.begin(); it != state.switches.end();) {
         if (it->second.source.item.expired()) it = state.switches.erase(it);
@@ -625,7 +643,7 @@ void events_dispatch() {
         PyErr_SetString(PyExc_MemoryError, "Could not reserve a plot callback pair");
         PyErr_Print();
     }
-    auto* module = PyImport_AddModule("dearpygui.dearpygui");
+    auto* module = PyImport_AddModule("dpgs.dpgs");
     if (!module) { PyErr_Print(); return; }
     mvPyObject factory(PyObject_GetAttrString(module, "_plot_event_job"));
     if (!factory.isOk()) { PyErr_Print(); return; }

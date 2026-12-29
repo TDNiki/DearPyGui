@@ -13,6 +13,10 @@
 *.sh   text eol=lf
 scripts/lines/integration.patch text eol=lf
 scripts/lines/plot.patch text eol=lf
+scripts/lines/dpgs.patch text eol=lf
+scripts/lines/dnd.patch text eol=lf
+scripts/lines/viewport.patch text eol=lf
+src/dnd/* text eol=lf
 scripts/lines/generate.py text eol=lf
 src/lines/* text eol=lf
 src/plots/* text eol=lf

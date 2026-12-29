@@ -17,6 +17,7 @@ struct Trace {
     unsigned long long first, revision, generation;
     size_t channel;
     double origin, step;
+    const unsigned long long* writes=nullptr;
     struct Column {
         const Trace& owner;
         const double* samples;
@@ -103,10 +104,23 @@ inline size_t anchor(const Data& old, const Data& next) {
     return k>distinct && border[k-1]<=distinct ? n-k : n;
 }
 
+constexpr size_t noSegment=size_t(-1);
+
+// Before closing a run, the outgoing edge can still change its last cap and
+// the peak flag at the start of a plateau. Keep the two possible splice points
+// for a ring append or replacement, including the state before those changes.
+struct MeshCursor {
+    Point last{};
+    double phase=0, rise=0;
+    size_t count=0, plateau=noSegment, segments=0, stop=0;
+    bool tail=false, flat=false;
+};
+
 struct Mesh {
     std::vector<Segment> segments;
     std::vector<double> offsets;
     double initial=0;
+    MeshCursor cursors[2];
 };
 
 struct Workspace { Mesh mesh; };
@@ -116,8 +130,6 @@ inline double spanLength(double dx,double dy) {
     if(squared>=1.e-280 && std::isfinite(squared)) return std::sqrt(squared);
     return std::hypot(dx,dy); // subnormal or potentially overflowing components
 }
-
-constexpr size_t noSegment=size_t(-1);
 
 // A span crossing the clip margin or longer than a shader block. Return
 // which original endpoints were emitted so caps and plateaus stay correct.
@@ -148,36 +160,36 @@ inline void clipSpan(std::vector<Segment>& out, Point a, Point b, double dx, dou
     }
 }
 
-// One forward pass. Distance is accumulated before clipping, including
-// invisible portions of the curve. A gap ends the run and its phase.
-template<class Samples,class Transform>
-void tessellateInto(Workspace& work,const Samples& data,Transform project,double dpi,
-                    double initial,Point lo,Point hi) {
-    auto& mesh=work.mesh;
+// Full and incremental builds use the same clipping, peak and arc-length rules.
+// record() receives each valid input vertex, even if it emits no segment.
+template<class Samples,class Transform,class Record>
+void tessellateRange(Mesh& mesh,const Samples& data,Transform project,double dpi,
+                     MeshCursor cursor,Point lo,Point hi,
+                     const std::vector<double>* phases,Record record) {
     auto& out=mesh.segments;
-    out.clear();
-    mesh.initial=initial;
     const size_t n=(std::min)(data[0].size(),data[1].size());
     mesh.offsets.resize(n);
-    out.reserve(n);
-    Point last{};
-    double s=initial, rise=0;
-    size_t count=0, plateau=noSegment;
-    bool tail=false, flat=false;
+    auto& last=cursor.last;
+    double& s=cursor.phase;
+    double& rise=cursor.rise;
+    size_t& count=cursor.count;
+    size_t& plateau=cursor.plateau;
+    bool& tail=cursor.tail;
+    bool& flat=cursor.flat;
     auto finish=[&]() {
         if(count==1) out.push_back({float(last.x),float(last.y),0,0,0,Single});
         else if(count && tail) out.back().flags=float(int(out.back().flags)|Last);
         count=0; tail=flat=false; rise=s=0;
     };
-    for(size_t i=0;i<n;++i) {
+    auto advance=[&](size_t i) {
         const double x=data[0][i], y=data[1][i];
         const Point p=std::isfinite(x)&&std::isfinite(y)?project(x,y):Point{NAN,NAN};
         if(!std::isfinite(p.x) || !std::isfinite(p.y)) {
-            finish(); mesh.offsets[i]=0; continue;
+            finish(); mesh.offsets[i]=0; return;
         }
         if(count) {
             const double dx=p.x-last.x, dy=p.y-last.y, length=spanLength(dx,dy);
-            if(length==0) {mesh.offsets[i]=s;continue;}
+            if(length==0) {mesh.offsets[i]=s;record(i,false,0.);return;}
             if(!std::isfinite(length)) finish();
             else {
                 // A local extremum is known only when its outgoing slope is
@@ -196,15 +208,46 @@ void tessellateInto(Workspace& work,const Samples& data,Transform project,double
                     if(!flat) plateau=head;
                     flat=true;
                 } else {flat=false;rise=dy;}
-                s+=length/dpi;
+                const double distance=length/dpi;
+                record(i,false,distance);
+                s+=distance;
                 if(s>=396.) s=s<792.?s-396.:std::fmod(s,396.);
             }
+        }
+        if(!count) {
+            if(phases) s=(*phases)[i];
+            record(i,true,0.);
         }
         mesh.offsets[i]=s;
         ++count;
         last=p;
+    };
+    size_t i=cursor.stop;
+    const bool checkpoint=phases || i;
+    const size_t firstCheckpoint=checkpoint ? n-(std::min)(n,size_t(2)) : n;
+    for(;i<firstCheckpoint;++i) advance(i);
+    for(;i<n;++i) {
+        advance(i);
+        cursor.segments=out.size();
+        cursor.stop=i+1;
+        mesh.cursors[cursor.stop%2]=cursor;
     }
     finish();
+}
+
+// In legacy mode a gap resets the phase to zero. With per-run phases the
+// caller supplies the geometric offset at each run's first valid vertex.
+template<class Samples,class Transform>
+void tessellateInto(Workspace& work,const Samples& data,Transform project,double dpi,
+                    double initial,Point lo,Point hi,const std::vector<double>* phases=nullptr) {
+    auto& mesh=work.mesh;
+    mesh.segments.clear();
+    mesh.segments.reserve((std::min)(data[0].size(),data[1].size()));
+    mesh.initial=initial;
+    mesh.cursors[0].stop=mesh.cursors[1].stop=0;
+    MeshCursor cursor;
+    cursor.phase=initial;
+    tessellateRange(mesh,data,project,dpi,cursor,lo,hi,phases,[](size_t,bool,double){});
 }
 
 template<class Transform>

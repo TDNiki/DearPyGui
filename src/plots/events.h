@@ -5,8 +5,10 @@
 class mvAppItem;
 struct mvPlotConfig;
 struct ImPlotItemGroup;
+namespace Lines {struct LineFrame;}
 
 namespace plots {
+const Lines::LineFrame* line_frame(mvAppItem* item,int& frame);
 PyObject* events(const char* operation, PyObject* args);
 void events_reset();
 void events_publish(int frame);

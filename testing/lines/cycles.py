@@ -1,7 +1,7 @@
 """Exercise context, device, series and cache destruction in one process."""
 import argparse
 import json
-import dearpygui.dearpygui as d
+import dpgs.dpgs as d
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--cycles", type=int, default=100)

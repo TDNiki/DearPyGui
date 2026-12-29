@@ -74,9 +74,9 @@ def summarize(rows, full):
 
 
 def measure(options, mode, capacity, op, run, output):
-    import dearpygui
-    import dearpygui._dearpygui as binary
-    import dearpygui.dearpygui as d
+    import dpgs
+    import dpgs._dearpygui as binary
+    import dpgs.dpgs as d
 
     def resource_counts():
         private, working, handles = memory()
@@ -110,7 +110,7 @@ def measure(options, mode, capacity, op, run, output):
         with zipfile.ZipFile(options.wheel) as archive:
             for module in (binary, d):
                 path = Path(module.__file__)
-                if archive.read("dearpygui/" + path.name) != path.read_bytes():
+                if archive.read("dpgs/" + path.name) != path.read_bytes():
                     raise ValueError(f"{path} differs from {options.wheel}")
     # Keep data generation outside the comparison. Bound the allocation for
     # hour-long endurance runs and measure their generation separately.
@@ -126,7 +126,7 @@ def measure(options, mode, capacity, op, run, output):
     user = ctypes.windll.user32
     result = dict(mode=mode, operation=op, capacity=capacity, run=run, python=sys.version,
                   host=platform.node(), os=platform.platform(), backend="D3D11",
-                  module=str(binary.__file__), version=getattr(dearpygui, "__version__", "development"),
+                  module=str(binary.__file__), version=getattr(dpgs, "__version__", "development"),
                   module_sha256=hashlib.sha256(Path(binary.__file__).read_bytes()).hexdigest(),
                   wrapper_sha256=hashlib.sha256(Path(d.__file__).read_bytes()).hexdigest(),
                   dpi=user.GetDpiForSystem(), screen=(user.GetSystemMetrics(0), user.GetSystemMetrics(1)),

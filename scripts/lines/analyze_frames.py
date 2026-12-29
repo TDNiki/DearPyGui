@@ -89,12 +89,15 @@ def main():
     for name,value in data["host"].items():
         if not name.endswith("cp310-cp310-win_amd64.whl"):
             continue
-        base="+" not in name
-        wheel=p.parents[3]/"dist"/("baseline" if base else "lines")/name
+        # Both dpgs and the unmodified reference use versions without a "+".
+        base=name.startswith("dearpygui-2.3.1-")
+        package="dpgs" if name.startswith("dpgs-") else "dearpygui"
+        folder="dpgs" if package=="dpgs" else ("baseline" if base else "lines")
+        wheel=Path(__file__).resolve().parents[2]/"dist"/folder/name
         if hashlib.sha256(wheel.read_bytes()).hexdigest()!=value:
             raise ValueError(name)
         with ZipFile(wheel) as z:
-            hashes[base]=hashlib.sha256(z.read("dearpygui/_dearpygui.pyd")).hexdigest()
+            hashes[base]=hashlib.sha256(z.read(f"{package}/_dearpygui.pyd")).hexdigest()
     rows=[analyze(p/"bench"/s["name"],s,hashes[s["mode"]=="A"]) for s in data["samples"]]
     groups={(r["profile"],r["mode"],r["run"]) for r in rows}
     if len(rows)!=60 or groups!={(a,b,c) for a in ("P1","P2","P3")

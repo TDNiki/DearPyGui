@@ -3,7 +3,7 @@ import argparse
 import math
 import time
 
-import dearpygui.dearpygui as dpg
+import dpgs as dpg
 
 
 def run(frames=0):
